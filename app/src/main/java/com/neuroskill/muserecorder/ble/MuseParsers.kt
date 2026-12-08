@@ -340,15 +340,26 @@ object MuseProtocol {
         private var intercept = t0
         private var slope = 1.0 / rateHz
 
+        /** 已经给出的最后一个时间戳：后面的只许往前走 */
+        private var lastOut = Double.NEGATIVE_INFINITY
+
+        /** 倒退时至少往前挪的量（半个样本） */
+        private val minStep = 0.5 / rateHz
+
         /**
          * 消费接下来 n 个样本，用包到达时间 [hostTime] 拟合后输出每个样本的时间戳。
+         * 输出保证严格递增：拟合线被到达时间的抖动带着往回走时，按半个样本往前挪
+         * （否则 CSV 里会出现时间倒退的行）。
          */
         fun timestamps(n: Int, hostTime: Double, out: DoubleArray) {
             require(out.size >= n)
             val lastIdx = (sampleIndex + n - 1).toDouble()
             update(lastIdx, hostTime)
             for (k in 0 until n) {
-                out[k] = slope * (sampleIndex + k) + intercept
+                var t = slope * (sampleIndex + k) + intercept
+                if (t <= lastOut) t = lastOut + minStep
+                out[k] = t
+                lastOut = t
             }
             sampleIndex += n
         }

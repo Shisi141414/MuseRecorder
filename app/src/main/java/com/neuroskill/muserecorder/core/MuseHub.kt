@@ -1,7 +1,10 @@
 package com.neuroskill.muserecorder.core
 
+import android.bluetooth.BluetoothAdapter
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.util.Log
 import com.neuroskill.muserecorder.R
 import com.neuroskill.muserecorder.ble.Capabilities
@@ -13,6 +16,7 @@ import com.neuroskill.muserecorder.ble.MuseBle
 import com.neuroskill.muserecorder.ble.MuseProtocol
 import com.neuroskill.muserecorder.ble.ScanItem
 import com.neuroskill.muserecorder.util.Locales
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +26,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -34,6 +39,10 @@ import java.util.concurrent.atomic.AtomicLong
 object MuseHub {
 
     private const val TAG = "MuseHub"
+
+    /** 断得这么久以内（被系统结束后）重启，才自动恢复连接 */
+    private const val HEARTBEAT_S = 15
+    private const val RESUME_WINDOW_MS = 10 * 60 * 1000L
 
     lateinit var appContext: Context
         private set
@@ -57,21 +66,54 @@ object MuseHub {
     /** 最近一次读取的 RSSI（dBm），未知为 Int.MIN_VALUE */
     val rssi = MutableStateFlow(Int.MIN_VALUE)
 
-    /** 连接日志（最近 60 条，排障用；UI 展示最新在前） */
+    /**
+     * 连接日志：内存保留最近 400 条，同时落盘，重启后读回（见 [ConnectionLog]）。
+     * UI 展示最新在前。
+     */
     data class LogLine(val time: String, val text: String, val kind: LogKind)
 
     val logLines = MutableStateFlow<List<LogLine>>(emptyList())
-    private val logBuf = ArrayDeque<LogLine>()
+
+    /** 读回上次的记录、写下这次启动的标记之后才完成；「恢复连接」的日志等它，保证先后顺序 */
+    private val logReady = CompletableDeferred<Unit>()
+
+    /** 启动标记写下之前产生的日志先攒在这里，之后按原顺序补在标记后面（免得排到标记前面去） */
+    private val earlyLines = ArrayList<LogLine>()
+    @Volatile private var logStarted = false
 
     fun pushLog(line: String, kind: LogKind = LogKind.INFO) {
-        synchronized(logBuf) {
-            logBuf.addLast(
-                LogLine(SimpleDateFormat("HH:mm:ss", Locale.US).format(Date()), line, kind),
-            )
-            while (logBuf.size > 60) logBuf.removeFirst()
-            logLines.value = logBuf.toList()
+        val entry = LogLine(SimpleDateFormat("HH:mm:ss", Locale.US).format(Date()), line, kind)
+        synchronized(earlyLines) {
+            if (!logStarted) {
+                earlyLines.add(entry)
+                return
+            }
         }
+        publish(entry)
     }
+
+    private fun publish(entry: LogLine) {
+        logLines.value = ConnectionLog.add(entry)
+        if (appContextSet && entry.kind != LogKind.INFO) ConnectionLog.saveSoon(appContext, scope)
+    }
+
+    /** 上次运行带着「保持连接」被意外结束的时刻（0 = 没有） */
+    private var interruptedAtMs = 0L
+
+    /** 进程重启后是否应当恢复连接（上次被意外结束且就在不久前） */
+    private var resumePending = false
+
+    /** 启动时是否满足恢复条件（恢复与否都不再变，只用于决定写哪条启动日志） */
+    private var resumeEligible = false
+
+    private var inForeground = true
+
+    /** 按应用语言取字符串 */
+    private fun txt(id: Int, vararg args: Any): String =
+        Locales.ctx(appContext).getString(id, *args)
+
+    private fun hms(ms: Long): String =
+        SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date(ms))
 
     class QualityState(val levels: IntArray = IntArray(4) { -1 }, val headbandOn: Boolean = false)
     val quality = MutableStateFlow(QualityState())
@@ -199,16 +241,99 @@ object MuseHub {
     private var qualityEst: QualityEstimator? = null
     private var appContextSet = false
 
+    /** 中心是否已经初始化。进程可能只是被一条蓝牙开关广播拉起（例如开机时蓝牙自动打开），这时没有连接可处理 */
+    val isInitialized: Boolean get() = appContextSet
+
+    private val btStateReceiver = BluetoothStateReceiver()
+
     fun init(context: Context) {
         if (appContextSet) return
         appContext = context.applicationContext
         prefs = Prefs(appContext)
         appContextSet = true
         CrashReporter.install(appContext)
-        // 上次崩溃提示（一次性）
-        CrashReporter.lastCrashName(appContext)?.let { name ->
-            pushLog("上次异常记录: $name (Download/MuseRecorder)", LogKind.ERROR)
+
+        // 手机蓝牙开关：新系统只把这条广播发给运行时注册的接收器，清单里声明的那个收不到
+        // （系统日志里是 skipped by policy）。进程活着期间动态注册一个：蓝牙一关就立刻收掉手里的连接，
+        // 一开就立刻继续重连，不用等看门狗或下一轮定时
+        try {
+            val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+            if (Build.VERSION.SDK_INT >= 33) {
+                appContext.registerReceiver(btStateReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                appContext.registerReceiver(btStateReceiver, filter)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "register bluetooth state receiver failed", e)
         }
+
+        // 上次运行是否带着「保持连接」被意外结束（例如系统清理了后台）
+        if (prefs.wantConnected) {
+            interruptedAtMs = prefs.lastAliveMs
+            resumePending = prefs.autoReconnect && prefs.lastDeviceAddress.isNotBlank() &&
+                System.currentTimeMillis() - prefs.lastAliveMs in 0..RESUME_WINDOW_MS
+            resumeEligible = resumePending
+            prefs.wantConnected = false        // 真要恢复时会重新置位
+        }
+        ble.onWantChanged = { want ->
+            try {
+                prefs.wantConnected = want
+                if (want) prefs.lastAliveMs = System.currentTimeMillis()
+            } catch (_: Exception) {
+            }
+        }
+        ble.autoReconnect = prefs.autoReconnect
+        // 头环换了蓝牙地址：保存的「上次设备」也跟着换，否则下次一点连接还是用旧地址
+        ble.onAddressChanged = { old, new ->
+            try {
+                if (prefs.lastDeviceAddress.equals(old, ignoreCase = true)) prefs.lastDeviceAddress = new
+            } catch (_: Exception) {
+            }
+        }
+
+        // 连接日志：先读回上次留下的记录，再写下这次启动的标记。
+        // 无论读回是否顺利，都要把「攒着的日志」放出来，否则日志框会一直空白
+        scope.launch {
+            try {
+                val older = withContext(Dispatchers.IO) {
+                    try { ConnectionLog.load(appContext) } catch (e: Exception) { emptyList() }
+                }
+                ConnectionLog.prepend(older)
+                val version = try {
+                    appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName ?: "?"
+                } catch (_: Exception) {
+                    "?"
+                }
+                val now = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+                publish(LogLine(now, txt(R.string.log_app_start_fmt, hms(System.currentTimeMillis()), version), LogKind.INFO))
+                CrashReporter.lastCrashName(appContext)?.let { name ->
+                    publish(LogLine(now, txt(R.string.log_last_crash_fmt, name), LogKind.ERROR))
+                }
+                if (!resumeEligible && interruptedAtMs > 0) {
+                    publish(LogLine(now, txt(R.string.log_interrupted_fmt, hms(interruptedAtMs)), LogKind.WARN))
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "restore connection log failed", e)
+            } finally {
+                // 标记写完了：把此前攒下的日志按原顺序接在后面
+                val early = synchronized(earlyLines) {
+                    val copy = earlyLines.toList()
+                    earlyLines.clear()
+                    logStarted = true
+                    copy
+                }
+                for (e in early) publish(e)
+                logReady.complete(Unit)
+            }
+        }
+        // 周期落盘
+        scope.launch {
+            while (isActive) {
+                delay(3000)
+                withContext(Dispatchers.IO) { ConnectionLog.flush(appContext) }
+            }
+        }
+
         // 重启后恢复上次选择的事件为「已选」态（避免回到灰色未选择）
         tracker.selectedName.value = prefs.lastEventName.takeIf { it.isNotBlank() }
         qualityEst = QualityEstimator { levels, headOn ->
@@ -216,31 +341,40 @@ object MuseHub {
             recorder.setHsi(levels)
         }
         recorder.onFatal = { msg ->
+            ble.recording = false
             errors.value = msg
             pushLog(msg, LogKind.ERROR)
             closeEventFileIfIdle()
         }
-        // 状态联动：断开/恢复时写入标记
+        // 状态联动：断开/恢复时写入标记。
+        // 重连成功之前状态会先经过「已连接（配置中）」，只看上一个状态会漏掉「已恢复」，
+        // 所以用「哪个录制文件里写过断线标记」记住这盘录制断过线（换了文件就不再补写）
         scope.launch {
             var prev: ConnStatus? = null
+            var droppedIn: String? = null
             conn.collect { s ->
                 if (s.status != prev) {
-                    if (recorder.isRecording) {
-                        when (s.status) {
-                            ConnStatus.RECONNECTING, ConnStatus.CONNECTING ->
-                                if (prev == ConnStatus.STREAMING) recorder.addMarker("BLE_Disconnected")
-                            ConnStatus.STREAMING ->
-                                if (prev == ConnStatus.RECONNECTING || prev == ConnStatus.CONNECTING)
-                                    recorder.addMarker("BLE_Reconnected")
-                            else -> {}
+                    val file = if (recorder.isRecording) recorder.state.value?.fileName else null
+                    when (s.status) {
+                        ConnStatus.RECONNECTING, ConnStatus.CONNECTING ->
+                            if (file != null && prev == ConnStatus.STREAMING) {
+                                recorder.addMarker("BLE_Disconnected")
+                                droppedIn = file
+                            }
+                        ConnStatus.STREAMING -> {
+                            if (file != null && file == droppedIn) recorder.addMarker("BLE_Reconnected")
+                            droppedIn = null
                         }
+                        else -> {}
                     }
                     prev = s.status
                 }
             }
         }
-        // 速率统计
+        // 速率统计；顺带同步「是否在录制」并给「保持连接」打心跳
+        // （心跳用于判断 App 是不是被系统在连接途中结束的）
         scope.launch {
+            var tick = 0
             while (isActive) {
                 val e0 = eegCount.get(); val a0 = accCount.get()
                 val g0 = gyroCount.get(); val p0 = ppgCount.get(); val o0 = opticsCount.get()
@@ -252,8 +386,39 @@ object MuseHub {
                     ppgRate = (ppgCount.get() - p0).toFloat(),
                     opticsRate = (opticsCount.get() - o0).toFloat(),
                 )
+                ble.recording = recorder.isRecording
+                if (ble.wantsConnection && ++tick >= HEARTBEAT_S) {
+                    tick = 0
+                    prefs.lastAliveMs = System.currentTimeMillis()
+                }
             }
         }
+
+        // 服务被系统重新拉起而进程是新的：这里就得恢复连接。前台服务一启动就会看状态，
+        // 看到空闲会立刻自行退出，所以不能等到 onStartCommand
+        if (resumePending && context is RecordingService) maybeResumeAfterRestart(fromService = true)
+    }
+
+    /** 被系统结束后重启：若上次是带着连接被中断的，自动接着连 */
+    fun maybeResumeAfterRestart(fromService: Boolean) {
+        if (!resumePending) return
+        resumePending = false
+        val address = prefs.lastDeviceAddress
+        val name = prefs.lastDeviceName
+        if (!prefs.autoReconnect || address.isBlank() || !ble.hasConnectPermission()) return
+        scope.launch {
+            logReady.await()
+            pushLog(txt(R.string.log_resume_after_kill_fmt, hms(interruptedAtMs)), LogKind.WARN)
+        }
+        if (!fromService) startService()
+        ble.connect(scope, address, name, justScanned = false)
+    }
+
+    /** 界面进出前台（锁屏、切到别的应用）；只在状态变化时记一条，便于对照断线时刻 */
+    fun onAppForeground(foreground: Boolean) {
+        if (foreground == inForeground) return
+        inForeground = foreground
+        pushLog(txt(if (foreground) R.string.log_app_foreground else R.string.log_app_background))
     }
 
     // ---------------- 对外操作 ----------------
@@ -287,24 +452,26 @@ object MuseHub {
         prefs.lastDeviceName = name ?: ""
         prefs.lastDeviceAddress = address
         startService()
-        ble.connect(scope, address, name)
+        ble.connect(scope, address, name, justScanned = false)
     }
 
     fun disconnect() {
+        prefs.wantConnected = false
         if (recorder.isRecording) {
             scope.launch {
                 recorder.addMarker("RecordingStopped_Disconnect")
+                ble.disconnect()          // 先停连接：免得收尾的这几秒里恰好断线、又触发一轮重连
                 stopRecordingInternal()
-                ble.disconnect()
             }
         } else {
             ble.disconnect()
         }
     }
 
-    fun onBluetoothOff() {
-        ble.forceReset("蓝牙已关闭")
-    }
+    /** 手机蓝牙被关闭 / 恢复：连接意愿不变，蓝牙层自己等待并继续重连 */
+    fun onBluetoothOff() = ble.onBluetoothOff()
+
+    fun onBluetoothOn() = ble.onBluetoothOn()
 
     fun applyPrefsToBle() {
         ble.wantAccel = prefs.recordAccel
@@ -330,6 +497,7 @@ object MuseHub {
                 errors.value = Locales.ctx(appContext).getString(R.string.err_record_file)
                 return false
             }
+            ble.recording = true
             recorder.setBattery(battery.value)
             startService()
             // 开始新脑电记录：关闭独立事件表，后续事件将落入本次记录的事件表
@@ -346,6 +514,7 @@ object MuseHub {
 
     private suspend fun stopRecordingInternal() {
         recorder.stop()
+        ble.recording = false
         closeEventFileIfIdle()
     }
 
@@ -384,6 +553,7 @@ object MuseHub {
 
         override fun onState(state: ConnState) {
             conn.value = state
+            if (state.status == ConnStatus.STREAMING) errors.value = null      // 数据恢复：清掉之前的出错提示
             if (state.status != lastLoggedStatus) {
                 lastLoggedStatus = state.status
                 if (state.status == ConnStatus.STREAMING) {
@@ -404,7 +574,13 @@ object MuseHub {
                         ConnStatus.DISCONNECTED -> R.string.status_disconnected
                         else -> R.string.status_idle
                     }
-                    val text = s(R.string.log_state_fmt, s(nameRes)) +
+                    // 「重连中（第 N 次）」要带上次数；占位符没参数会直接抛异常
+                    val name = if (state.status == ConnStatus.RECONNECTING) {
+                        s(R.string.status_reconnecting, maxOf(state.attempt, 1))
+                    } else {
+                        s(nameRes)
+                    }
+                    val text = s(R.string.log_state_fmt, name) +
                         (state.message?.let { " · $it" } ?: "")
                     pushLog(text, kind)
                 }

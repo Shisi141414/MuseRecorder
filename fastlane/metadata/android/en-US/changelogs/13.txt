@@ -1,0 +1,3 @@
+- Event records: share or delete a single event
+- Data file rows show duration, end time and size
+- Record button no longer overflows while recording

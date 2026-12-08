@@ -3,7 +3,7 @@
 English | **[中文](README.md)**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v1.5.0-blue)](https://github.com/Shisi141414/MuseRecorder/releases)
+[![Release](https://img.shields.io/badge/release-v1.9.0-blue)](https://github.com/Shisi141414/MuseRecorder/releases)
 
 > An independent community project, not affiliated with InterAxon Inc. "Muse" is a trademark of InterAxon Inc.
 > Author: Han Haoqi (韩浩琦)
@@ -30,16 +30,26 @@ foreground service + wake lock + automatic reconnection.
 | Battery / telemetry | Battery percent (color tiers 60–100 green / 20–59 amber / 0–19 red); voltage & temperature on legacy devices |
 | Recording | CSV: EEG (µV, 256 Hz), accelerometer/gyroscope (52 Hz), PPG/optics (64 Hz), battery, HSI columns |
 | Event markers | 4 quick keys on overview + 9 renameable keys + custom text; automatic connect/disconnect markers |
-| Stability | Foreground service, wake lock, data watchdog, exponential-backoff auto-reconnect, GATT cache refresh, background connect mode |
+| Stability | Foreground service, wake lock, data watchdog; after a drop the app checks whether the headband is still reachable, reconnects quickly for five minutes, then waits for it to come back |
 | File management | Recent 15 + full browser (search + today/7d/30d filters), share & delete |
-| Connection log | Newest-first, 20 entries, color-coded (OK / state / fail / info) for easy troubleshooting |
+| Connection log | Newest-first, 20 entries, color-coded (OK / state / fail / info); saved automatically to `Download/MuseRecorder/connection-log.txt` and kept across restarts |
 | Languages | 简体中文 / English, UI and logs switch together |
 
 ## Download
 
 Get the latest APK from [Releases](https://github.com/Shisi141414/MuseRecorder/releases)
-(`MuseRecorder-v1.5.0.apk`), transfer it to your phone and install (allow unknown sources).
+(`MuseRecorder-v1.9.0.apk`), transfer it to your phone and install (allow unknown sources).
 Requires Android 8.0+.
+
+## Drops and reconnection
+
+- After losing its link, the headband waits only about five minutes and then powers itself off to save battery (a community-reported figure, not an official spec).
+- For five minutes after a drop the app retries quickly (first checking whether the headband is still reachable), then switches to waiting: the headband reconnects automatically as soon as it is powered on, until you disconnect.
+- Switching phone Bluetooth off, or the system stopping the app in the background, no longer loses the reconnect: it resumes when Bluetooth is back on, and the connection is restored if the app is reopened within ten minutes.
+- If the link is up but no data arrives for five seconds, the app nudges the headband once; with no data for twelve seconds it treats the link as dropped and reconnects.
+- When the data comes back (after a reconnect, or after a nudge) the EEG timestamps restart from that moment, so the CSV keeps a real gap; a reconnect leaves a `BLE_Disconnected` / `BLE_Reconnected` pair of markers.
+- Every drop is written to the connection log: who closed the link, how long it had been up, how long the gap was, the last signal and battery level, and whether the headband was still reachable afterwards.
+  The log lives in `Download/MuseRecorder/connection-log.txt` — send it to the developer if you run into trouble.
 
 ## CSV format (Mind Monitor compatible)
 

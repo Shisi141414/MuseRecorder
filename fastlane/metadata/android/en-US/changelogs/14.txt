@@ -1,0 +1,2 @@
+- Share / Delete are always visible under each event
+- Fixed: events recorded before the update could not be deleted

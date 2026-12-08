@@ -19,19 +19,24 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.ParcelUuid
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.neuroskill.muserecorder.R
 import com.neuroskill.muserecorder.ble.MuseProtocol.RlsCorrector
 import com.neuroskill.muserecorder.ble.MuseProtocol.SampleBatch
 import com.neuroskill.muserecorder.util.Locales
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class Protocol { ATHENA, LEGACY }
 
@@ -44,6 +49,8 @@ data class ConnState(
     val protocol: Protocol? = null,
     val attempt: Int = 0,
     val message: String? = null,
+    /** 正在积极寻找/等待头环：此期间需要保持手机不休眠，否则重连会被睡眠拖住 */
+    val searching: Boolean = false,
 )
 
 data class ScanItem(val name: String?, val address: String, val rssi: Int, val lastSeenMs: Long)
@@ -74,6 +81,13 @@ enum class LogKind { INFO, OK, WARN, ERROR }
  * 数据看门狗与自动重连。
  *
  * 所有 onXxx 回调在 Binder 线程触发，实现方需自行保证线程安全。
+ *
+ * 连接部分的结构（v1.9.0 重写）：
+ *  - 每次连接尝试是一个独立的 [Attempt]，自带回调与等待对象；回调只认自己这一次，
+ *    旧尝试的残留回调一律丢弃，不会把新一轮连接搅失败。
+ *  - [runConnectionLoop] 是唯一的重连循环；用户断开或发起新连接时用「代数」让旧循环失效，
+ *    任何时候最多只有一个循环在跑。
+ *  - 断线后先探测头环是否还在线（[probeAdvertising]），再按 [ReconnectPolicy] 的节奏重连。
  */
 @SuppressLint("MissingPermission")
 class MuseBle(private val context: Context, private val listener: Listener) {
@@ -96,9 +110,26 @@ class MuseBle(private val context: Context, private val listener: Listener) {
 
     companion object {
         private const val TAG = "MuseBle"
-        private val BACKOFF_S = longArrayOf(2, 3, 5, 8, 13, 21, 30)
         private const val WATCHDOG_STALL_MS = 5000L
         private const val WATCHDOG_DROP_MS = 12000L
+
+        /** 看门狗主动断开后等系统回报的上限；超过就按「已断开」处理（蓝牙服务异常时可能永远不回报） */
+        private const val DROP_CONFIRM_MS = 3000L
+
+        /** 蓝牙链路连上后，等读出设备信息的上限 */
+        private const val SERVICES_WAIT_MS = 12000L
+
+        /** 同一应用两次启动扫描的最短间隔（安卓限制 30 秒内最多 5 次，超限直接报错） */
+        private const val MIN_SCAN_INTERVAL_MS = 6500L
+
+        /** 断开前信号强于此值就不太像距离问题 */
+        private const val RSSI_STRONG_DBM = -70
+
+        // 内部结果码（系统状态码之外的几种情况）
+        private const val R_LINK_LOST = Int.MIN_VALUE + 11
+        private const val R_ABORTED = Int.MIN_VALUE + 12
+        private const val R_DISCOVER_START = Int.MIN_VALUE + 13
+
         private const val EEG_COMPLETE_IDX_LEGACY = 1   // AF7 包到达即一组完成
         private const val PPG_COMPLETE_IDX_LEGACY = 2   // red 包到达即一组完成
         val ATHENA_PRESETS = setOf(
@@ -117,6 +148,15 @@ class MuseBle(private val context: Context, private val listener: Listener) {
     @Volatile var lightOff = false
     @Volatile var autoReconnect = true
 
+    /** 正在录制（影响静候阶段的重连节奏） */
+    @Volatile var recording = false
+
+    /** 「保持连接」的意愿变化时通知；用于落盘，App 被系统结束后重启可据此恢复 */
+    @Volatile var onWantChanged: ((Boolean) -> Unit)? = null
+
+    /** 头环的蓝牙地址变了（旧地址, 新地址）；外部据此更新保存的设备 */
+    @Volatile var onAddressChanged: ((String, String) -> Unit)? = null
+
     @Volatile var currentState = ConnState()
         private set
 
@@ -133,21 +173,31 @@ class MuseBle(private val context: Context, private val listener: Listener) {
     private var scanCallback: ScanCallback? = null
     @Volatile private var deepScan = false
 
+    /** 最近一次启动扫描的时刻（elapsedRealtime）；用户扫描与重连探测共用这个限额 */
+    @Volatile private var lastScanStartMs = 0L
+
     private var scope: CoroutineScope? = null
-    private var gatt: BluetoothGatt? = null
+
+    /** 当前这一次连接尝试；只在尝试进行期间非空 */
+    @Volatile private var session: Attempt? = null
     private var targetName: String? = null
     private var targetAddress: String? = null
     @Volatile private var shouldStayConnected = false
-    @Volatile private var protocol: Protocol? = null
+
+    /** 连接代数：每次用户发起新连接或断开都 +1，旧的重连循环据此知道自己已失效 */
+    private val generation = AtomicInteger(0)
+
+    /** 用来立刻唤醒重连循环里的等待（用户断开、手机蓝牙恢复时不必等到超时） */
+    @Volatile private var loopWake: CompletableDeferred<Unit>? = null
+
     @Volatile private var lastDataMs = 0L
     private var caps = Capabilities()
 
-    private var servicesDeferred: CompletableDeferred<Int>? = null
-    private var mtuDeferred: CompletableDeferred<Int>? = null
-    private var descDeferred: CompletableDeferred<Int>? = null
-    private var connectionLost: CompletableDeferred<Unit>? = null
+    /** 本次连接里最近读到的头环电量，断线时写进日志帮助判断原因 */
+    @Volatile private var lastBattery = -1
 
-    private var controlChar: BluetoothGattCharacteristic? = null
+    /** 重连循环自己决定不再继续时（例如连上的不是 Muse），留在状态里的最后一句提示 */
+    @Volatile private var giveUpMessage: String? = null
 
     private val controlAssembler = MuseProtocol.ControlAssembler()
 
@@ -167,6 +217,84 @@ class MuseBle(private val context: Context, private val listener: Listener) {
     private var legacyPpgSampleIndex = 0L
 
     @Volatile private var lastCmdMs = 0L
+
+    /** 本轮连接尝试被中止（用户断开 / 被新连接取代 / 手机蓝牙关闭）：不算失败，不写日志 */
+    private class Stopped : CancellationException("connection attempt stopped")
+
+    /** 等了足够久蓝牙链路都没建立起来。静候阶段等不到头环属于正常现象，这类失败不刷屏 */
+    private class LinkTimeout(message: String) : IllegalStateException(message)
+
+    /**
+     * 一次连接尝试的独立上下文。每次尝试新建一个，回调只认自己这个实例——
+     * 旧尝试残留的回调（例如延迟发起的设备信息读取）不会再搅到新一轮连接上。
+     */
+    private class Attempt(val device: BluetoothDevice, val gen: Int, val retry: Int, val auto: Boolean) {
+        lateinit var gatt: BluetoothGatt
+
+        /** 蓝牙链路连上。链路断开或本次尝试被中止时也会被唤醒，由调用方判断是哪种情况 */
+        val connected = CompletableDeferred<Unit>()
+
+        /** 链路断开（任何原因）或本次尝试被中止 */
+        val lost = CompletableDeferred<Unit>()
+
+        /** 读设备信息的结果（服务发现） */
+        val services = CompletableDeferred<Int>()
+        @Volatile var mtu: CompletableDeferred<Int>? = null
+        @Volatile var descriptor: CompletableDeferred<Int>? = null
+
+        @Volatile var everConnected = false
+        @Volatile var streaming = false
+        @Volatile var dataOn = false             // 正式开流之后才采用数据（见 startStream）
+        @Volatile var selfClosed = false        // 由看门狗主动断开
+        @Volatile var aborted = false           // 被中止（非失败）
+        @Volatile var closed = false
+        @Volatile var endStatus = 0
+        val handled = AtomicBoolean(false)      // 断开处理只执行一次
+        var control: BluetoothGattCharacteristic? = null
+        var protocol: Protocol? = null
+        var streamingAtMs = 0L
+        var lostAtMs = 0L
+        /** 数据流期间最后一个数据包的时刻（断开时记下，用来算真正中断了多久；0 = 没进过数据流） */
+        var dataUntilMs = 0L
+        @Volatile var lastRssi = Int.MIN_VALUE
+
+        init {
+            lost.invokeOnCompletion { connected.complete(Unit) }
+        }
+
+        /** 唤醒所有等待方并带上结果码 */
+        fun wake(result: Int) {
+            services.complete(result)
+            mtu?.complete(result)
+            descriptor?.complete(result)
+        }
+
+        /**
+         * 关闭并释放这次连接的句柄。可以重复调用。
+         * 「已结束」标记可能先于句柄到手就被置上（发起连接期间被中止），所以只要句柄在就关。
+         */
+        fun close() {
+            closed = true
+            if (this::gatt.isInitialized) {
+                try { gatt.disconnect() } catch (_: Exception) {}
+                try { gatt.close() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    /** 探测头环是否还在线（还在广播）的结果 */
+    private class Probe(
+        val tried: Boolean,
+        val seen: Boolean,
+        val rssi: Int = 0,
+        val address: String? = null,
+        val error: Int = 0,
+    ) {
+        companion object {
+            /** 没有探测（首次连接由用户刚扫描到，不必探测） */
+            val NONE = Probe(tried = false, seen = false)
+        }
+    }
 
     // ====================== 扫描 ======================
 
@@ -193,7 +321,7 @@ class MuseBle(private val context: Context, private val listener: Listener) {
         stopScanInternal()
         deepScan = deep
         synchronized(scanResults) { scanResults.clear() }
-        setState(currentState.copy(status = ConnStatus.SCANNING, message = null))
+        setState(currentState.copy(status = ConnStatus.SCANNING, message = null, searching = false))
         val scanner = a.bluetoothLeScanner ?: return false
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
@@ -204,7 +332,7 @@ class MuseBle(private val context: Context, private val listener: Listener) {
         val cb = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val name = result.scanRecord?.deviceName ?: result.device.name
-                if (deepScan && (name == null || !name.startsWith("Muse"))) return
+                if (deep && (name == null || !name.startsWith("Muse"))) return
                 val item = ScanItem(name, result.device.address, result.rssi, System.currentTimeMillis())
                 synchronized(scanResults) { scanResults[item.address] = item }
             }
@@ -215,6 +343,7 @@ class MuseBle(private val context: Context, private val listener: Listener) {
             }
         }
         scanCallback = cb
+        lastScanStartMs = SystemClock.elapsedRealtime()
         try {
             scanner.startScan(filters, settings, cb)
         } catch (e: SecurityException) {
@@ -244,16 +373,26 @@ class MuseBle(private val context: Context, private val listener: Listener) {
         }
     }
 
-    // ====================== 连接 ======================
+    // ====================== 连接：对外 ======================
 
-    fun connect(scope: CoroutineScope, address: String, name: String?) {
+    /** 用户是否希望保持连接（断线后一直自动重连，直到用户主动断开） */
+    val wantsConnection: Boolean get() = shouldStayConnected
+
+    /**
+     * @param justScanned 这个地址是用户刚刚扫描到的：直接连，不必先确认头环在线。
+     *   false = 用的是上次保存的设备（重开 App 后恢复连接、点「上次设备」）：
+     *   头环可能重启过、换了地址，先花一两秒确认它在线并跟上新地址
+     */
+    fun connect(scope: CoroutineScope, address: String, name: String?, justScanned: Boolean = true) {
         val a = adapter
         if (a == null || !hasConnectPermission()) {
             setState(ConnState(ConnStatus.DISCONNECTED, message = str(R.string.err_no_permission)))
             return
         }
+        // 同一头环已在连接/重连途中：不重复发起（否则会有两个循环互相关对方的连接）
+        val cur = session
+        if (cur != null && shouldStayConnected && cur.device.address.equals(address, ignoreCase = true)) return
         stopScanInternal()
-        shouldStayConnected = true
         this.scope = scope
         targetAddress = address
         targetName = name
@@ -263,56 +402,616 @@ class MuseBle(private val context: Context, private val listener: Listener) {
             setState(ConnState(ConnStatus.DISCONNECTED, message = str(R.string.err_invalid_addr)))
             return
         }
-        scope.launch { runConnectionLoop(device) }
+        supersede()
+        setWant(true)
+        val gen = generation.get()
+        // 先同步把状态置为「连接中」再启动循环：前台服务一启动就会看状态，看到空闲会立刻自行退出
+        setStateIf(gen, ConnState(ConnStatus.CONNECTING, targetName, device.address, searching = true))
+        scope.launch { runConnectionLoop(gen, device, justScanned) }
     }
 
     /** 用户主动断开 */
     fun disconnect() {
-        shouldStayConnected = false
+        setWant(false)
+        supersede()
         stopScanInternal()
-        try { gatt?.disconnect() } catch (_: Exception) {}
-        closeGatt()
-        streaming = false
         setState(ConnState(ConnStatus.DISCONNECTED, name = targetName, address = targetAddress))
     }
 
-    /** 系统事件（蓝牙关闭）强制复位 */
+    /** 外部原因要求彻底断开（带提示语） */
     fun forceReset(reason: String) {
-        shouldStayConnected = false
+        setWant(false)
+        supersede()
         stopScanInternal()
-        try { gatt?.disconnect() } catch (_: Exception) {}
-        closeGatt()
-        streaming = false
         setState(ConnState(ConnStatus.DISCONNECTED, name = targetName, address = targetAddress, message = reason))
     }
 
-    @Volatile private var streaming = false
-
-    private fun closeGatt() {
-        try { gatt?.close() } catch (_: Exception) {}
-        gatt = null
+    /** 手机蓝牙被关闭：不放弃，关掉手里这次连接；重连循环会在蓝牙恢复后自动继续 */
+    fun onBluetoothOff() {
+        if (!shouldStayConnected) {
+            forceReset(str(R.string.bluetooth_off_short))
+            return
+        }
+        endCurrent()
+        wakeLoop()
     }
 
-    /** GATT 状态码的人话描述（排障用，随应用语言） */
+    /** 手机蓝牙恢复：立刻唤醒重连循环 */
+    fun onBluetoothOn() = wakeLoop()
+
+    private fun setWant(v: Boolean) {
+        if (shouldStayConnected == v) return
+        shouldStayConnected = v
+        onWantChanged?.invoke(v)
+    }
+
+    private fun alive(gen: Int) = shouldStayConnected && generation.get() == gen
+
+    /** 开新一代连接：让上一轮重连循环立即失效，并关掉它手里的连接 */
+    private fun supersede() {
+        generation.incrementAndGet()
+        endCurrent()
+        wakeLoop()
+    }
+
+    private fun endCurrent() {
+        val at = session ?: return
+        endAttempt(at)
+    }
+
+    /** 中止这次尝试（用户断开、被新连接取代或手机蓝牙关闭）：不记为失败 */
+    private fun endAttempt(at: Attempt) {
+        at.aborted = true
+        at.streaming = false
+        if (session === at) session = null
+        at.wake(R_ABORTED)
+        at.close()
+        at.lost.complete(Unit)
+    }
+
+    /** 只在「这一代」仍然当家时才更新状态，避免覆盖用户随后发起的新连接 */
+    private fun setStateIf(gen: Int, s: ConnState) {
+        if (generation.get() == gen) setState(s)
+    }
+
+    private fun setState(s: ConnState) {
+        currentState = s
+        // 界面层出任何问题都不许打断重连循环：状态照常更新，异常只记下来
+        // （旧版就是因为写状态日志时抛了异常，循环一进入「重连中」就死了）
+        try {
+            listener.onState(s)
+        } catch (e: Exception) {
+            Log.e(TAG, "onState listener failed", e)
+        }
+    }
+
+    private suspend fun nap(ms: Long) {
+        val w = loopWake?.takeIf { !it.isCompleted }
+            ?: CompletableDeferred<Unit>().also { loopWake = it }
+        withTimeoutOrNull(ms) { w.await() }
+    }
+
+    private fun wakeLoop() {
+        loopWake?.complete(Unit)
+    }
+
+    private fun deviceLabel(device: BluetoothDevice): String =
+        targetName?.takeIf { it.isNotBlank() } ?: device.address
+
+    // ====================== 连接：重连主循环 ======================
+
+    /**
+     * 首次连接 → 数据流 → 断线后按节奏重连，直到用户断开或关闭了自动重连。
+     * 同一时刻只会跑一个循环（见 [generation]）。
+     */
+    private suspend fun runConnectionLoop(gen: Int, initialDevice: BluetoothDevice, justScanned: Boolean) {
+        var device = initialDevice
+        var retry = 0                                   // 0 = 首次连接；≥1 = 断线后的第 N 次重连
+        var searchSinceMs = System.currentTimeMillis()  // 本轮搜索的起点（积极搜索 / 静候按它划分）
+        var dropAtMs = 0L                               // 上一次数据流中断的时刻
+        giveUpMessage = null                            // 循环自己决定不再重连时，给用户看的最后一句
+        var stuck = 0                                   // 连续「头环在线却连不上」的次数
+        var lastSeen: Boolean? = null                   // 上一次探测是否看到头环
+        var lastScanError = 0
+        var hintedOff = false
+        var hintedStuck = false
+        var waitedWholeCycle = false                   // 静候阶段这次尝试已经等满了一个周期（见下）
+
+        while (alive(gen)) {
+            if (adapter == null) {
+                setWant(false)
+                giveUpMessage = str(R.string.err_no_permission)
+                break
+            }
+
+            // 手机蓝牙被关闭：原地等到重新打开（旧版会就此彻底放弃）
+            if (!isBluetoothEnabled()) {
+                setStateIf(
+                    gen,
+                    ConnState(
+                        ConnStatus.RECONNECTING, targetName, device.address,
+                        attempt = maxOf(retry, 1), message = str(R.string.msg_bt_off),
+                    ),
+                )
+                listener.onLog(str(R.string.log_bt_off), LogKind.WARN)
+                while (alive(gen) && !isBluetoothEnabled()) nap(1000L)
+                if (!alive(gen)) break
+                listener.onLog(str(R.string.log_bt_restored), LogKind.OK)
+            }
+
+            val passive = ReconnectPolicy.isPassive(System.currentTimeMillis() - searchSinceMs)
+
+            // 每次重连都先花一两秒看头环是否还在广播（头环在线时几乎立刻能扫到，只慢零点几秒）：
+            // 日志里能马上回答「头环是不是关机了」，也能跟上换了蓝牙地址的头环。
+            // 首次连接且地址是用户刚扫描到的，不必探测
+            val probe = if (retry >= 1 || !justScanned) probeAdvertising(device.address, targetName) else Probe.NONE
+            if (probe.address != null && !probe.address.equals(device.address, ignoreCase = true)) {
+                // 头环换了蓝牙地址（部分旧款用随机地址）：跟着换
+                val moved = try { adapter?.getRemoteDevice(probe.address) } catch (_: IllegalArgumentException) { null }
+                if (moved != null) {
+                    val oldAddress = device.address
+                    listener.onLog(str(R.string.log_address_changed_fmt, oldAddress, probe.address), LogKind.WARN)
+                    device = moved
+                    targetAddress = probe.address
+                    onAddressChanged?.invoke(oldAddress, probe.address)
+                }
+            }
+            if (probe.error != lastScanError) {
+                if (probe.error > 0) listener.onLog(str(R.string.log_probe_error_fmt, probe.error), LogKind.WARN)
+                lastScanError = probe.error
+            }
+            if (probe.tried && probe.seen != lastSeen) {
+                listener.onLog(
+                    if (probe.seen) str(R.string.log_probe_seen_fmt, probe.rssi)
+                    else str(R.string.log_probe_missing_fmt, (ReconnectPolicy.PROBE_MS / 1000).toInt()),
+                    if (probe.seen) LogKind.OK else LogKind.ERROR,
+                )
+                lastSeen = probe.seen
+            }
+
+            // 探测期间蓝牙刚好被关掉：不发起这次连接，回到顶部等蓝牙恢复
+            if (!isBluetoothEnabled()) continue
+
+            setStateIf(
+                gen,
+                if (retry == 0) {
+                    ConnState(ConnStatus.CONNECTING, targetName, device.address, searching = true)
+                } else {
+                    ConnState(
+                        ConnStatus.RECONNECTING, targetName, device.address, attempt = retry,
+                        searching = !passive,
+                        message = when {
+                            !probe.tried -> str(R.string.msg_reconnecting)
+                            probe.seen -> str(R.string.msg_headband_nearby)
+                            passive -> str(R.string.msg_passive)
+                            else -> str(R.string.msg_headband_missing)
+                        },
+                    )
+                },
+            )
+
+            // 静候阶段且没看到头环：这次尝试挂系统后台连接（头环一出现系统会自动连上）
+            val auto = passive && !probe.seen
+            try {
+                dropAtMs = connectOnce(device, gen, retry, probe, passive, dropAtMs)
+                // 走到这里 = 数据流恢复过、之后又断了：新一轮重连从第 1 次重新开始
+                retry = 1
+                searchSinceMs = dropAtMs
+                stuck = 0
+                lastSeen = null
+                hintedOff = false
+                hintedStuck = false
+            } catch (e: Stopped) {
+                if (!alive(gen)) break
+                continue        // 例如手机蓝牙被关闭：回到循环顶部等待恢复
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "connect attempt #$retry failed", e)
+                retry++
+                stuck = if (probe.seen) stuck + 1 else 0
+                // 静候阶段「没等到头环」是正常现象，不刷屏；头环在线却连不上、
+                // 或连上后出问题，照常记下来
+                val quiet = passive && !probe.seen && e is LinkTimeout
+                // 静候阶段挂着系统后台连接等满了一个周期：两次探测之间的等待已经等过了
+                waitedWholeCycle = quiet && auto
+                if (!quiet) listener.onLog(str(R.string.log_failed_fmt, e.message ?: e.javaClass.simpleName), LogKind.ERROR)
+            }
+            if (!alive(gen)) break
+            if (!autoReconnect) break
+
+            // ---- 这一步失败：等一会儿再来 ----
+            val since = System.currentTimeMillis() - searchSinceMs
+            val passiveNext = ReconnectPolicy.isPassive(since)
+            val waitMs = if (passiveNext) {
+                if (waitedWholeCycle) 0L else ReconnectPolicy.rearmMs(recording)
+            } else {
+                ReconnectPolicy.backoffMs(retry)
+            }
+            waitedWholeCycle = false
+            val seen = lastSeen == true
+            setStateIf(
+                gen,
+                ConnState(
+                    ConnStatus.RECONNECTING, targetName, device.address, attempt = retry,
+                    message = when {
+                        seen && stuck >= ReconnectPolicy.STUCK_AFTER -> str(R.string.log_bt_stuck)
+                        seen -> str(R.string.msg_headband_nearby)
+                        passiveNext -> str(R.string.log_headband_off_hint)
+                        else -> str(R.string.log_backoff_fmt, ((waitMs + 999) / 1000).toInt())
+                    },
+                    searching = !passiveNext,
+                ),
+            )
+            if (seen && stuck >= ReconnectPolicy.STUCK_AFTER && !hintedStuck) {
+                hintedStuck = true
+                listener.onError(str(R.string.log_bt_stuck))
+            }
+            if (!seen && passiveNext && !hintedOff) {
+                hintedOff = true
+                listener.onError(str(R.string.log_headband_off_hint))
+            }
+            nap(waitMs)
+        }
+
+        // 循环结束：只有「这一代」仍在当家时才收尾（用户断开时它自己已经改过状态）
+        if (generation.get() == gen) {
+            val msg: String? = if (shouldStayConnected) {
+                setWant(false)
+                str(R.string.log_reconnect_stopped).also { listener.onLog(it, LogKind.WARN) }
+            } else {
+                giveUpMessage
+            }
+            setState(ConnState(ConnStatus.DISCONNECTED, name = targetName, address = targetAddress, message = msg))
+        }
+    }
+
+    // ====================== 连接：单次尝试 ======================
+
+    /**
+     * 单次完整连接周期：连上 → 读设备信息 → 订阅 → 开流 → 挂起直到断开。
+     * 正常返回 = 数据流曾经正常、之后断开，返回断开时刻；失败抛异常；被中止抛 [Stopped]。
+     */
+    private suspend fun connectOnce(
+        device: BluetoothDevice,
+        gen: Int,
+        retry: Int,
+        probe: Probe,
+        passive: Boolean,
+        prevDropMs: Long,
+    ): Long {
+        // 静候阶段且没看到头环：挂系统后台连接（头环一出现系统会自动连上）；其余情况直连
+        val auto = passive && !probe.seen
+        val at = Attempt(device, gen, retry, auto)
+        // 先登记再发起：系统偶尔会在「发起连接」这一步还没返回时就回报「已断开」，
+        // 登记晚了这次回调会被当成残留丢掉，只能白等到超时，还把真实原因记成「超时」
+        session = at
+        val g = try {
+            device.connectGatt(context, auto, callbackFor(at), BluetoothDevice.TRANSPORT_LE)
+        } catch (e: Exception) {
+            Log.w(TAG, "connectGatt failed", e)
+            null
+        }
+        if (g == null) {
+            if (session === at) session = null
+            throw IllegalStateException(str(R.string.err_connect_gatt))
+        }
+        at.gatt = g
+        lastDataMs = System.currentTimeMillis()
+        lastBattery = -1
+        controlAssembler.reset()
+        caps = Capabilities()
+        // 序号与「重连中（第 N 次）」「重连成功（第 N 次重连）」用同一个数，免得同一次尝试前后对不上
+        listener.onLog(
+            if (auto) str(R.string.log_connect_bg_fmt, deviceLabel(device), maxOf(retry, 1))
+            else str(R.string.log_connect_fmt, deviceLabel(device), maxOf(retry, 1)),
+            LogKind.INFO,
+        )
+        // 关键：connectGatt 之后不要立刻读设备信息——必须等系统回报「已连上」再延迟 300ms
+        // （见 callbackFor / discoverLater），否则多数手机直接报 133 失败
+        try {
+            // ① 等蓝牙链路建立。探测过且没看到头环时早点收，去探下一轮；
+            //    看到过头环、或没探测过（首次连接）则多等一会儿
+            val waitMs = when {
+                // 静候阶段没看到头环：系统后台连接要挂满一个周期（把这次尝试和之后两次探测之间的
+                // 等待合成一段），这样头环一开机就能被系统直接连上。连接是系统代为完成的，
+                // 不需要 App 醒着——手机锁屏休眠时也连得回来
+                auto -> ReconnectPolicy.rearmMs(recording) * 2
+                else -> ReconnectPolicy.connectWaitMs(seen = probe.seen || !probe.tried)
+            }
+            withTimeoutOrNull(waitMs) { at.connected.await() }
+            ensureLive(at)                                  // 已断开 / 被中止 → 抛出
+            if (!at.everConnected) throw LinkTimeout(str(R.string.err_conn_timeout))
+
+            // ② 读设备信息（由回调一侧延迟发起）
+            val svc = withTimeoutOrNull(SERVICES_WAIT_MS) { at.services.await() }
+            ensureLive(at)
+            when {
+                // 等待期间链路断了 / 被中止：说清楚是哪种，不要把内部结果码当「系统蓝牙错误」报出来
+                svc == R_LINK_LOST -> throw IllegalStateException(failureText(at))
+                svc == R_ABORTED -> throw Stopped()
+                svc == null -> throw IllegalStateException(str(R.string.err_services_timeout))
+                svc == R_DISCOVER_START -> throw IllegalStateException(str(R.string.err_discover_start))
+                svc != BluetoothGatt.GATT_SUCCESS ->
+                    throw IllegalStateException(str(R.string.err_services_fmt, describeGattStatus(svc)))
+            }
+            listener.onLog(str(R.string.log_services_done), LogKind.OK)
+
+            // ③ Athena 数据帧较长，协商更大的传输单位（尽力而为）
+            requestMtuSafe(at)
+            ensureLive(at)
+
+            // ④ 判断协议
+            val charMap = HashMap<UUID, BluetoothGattCharacteristic>()
+            try {
+                for (s in g.services) for (c in s.characteristics) charMap[c.uuid] = c
+            } catch (_: Exception) {
+            }
+            val proto = when {
+                charMap.containsKey(MuseUuids.ATHENA_DATA1) -> Protocol.ATHENA
+                charMap.containsKey(MuseUuids.EEG_TP9) -> Protocol.LEGACY
+                // 首次连接读到空清单 = 不是 Muse；重连时读到空清单多半是一时的问题，
+                // 旧版会就此彻底断开，现在按失败重试
+                retry == 0 -> {
+                    setWant(false)
+                    giveUpMessage = str(R.string.err_not_muse)
+                    throw Stopped()
+                }
+                else -> throw IllegalStateException(str(R.string.err_not_muse))
+            }
+            at.protocol = proto
+            at.control = charMap[MuseUuids.CONTROL] ?: throw IllegalStateException(str(R.string.err_no_control))
+            setStateIf(gen, ConnState(ConnStatus.CONNECTED, targetName, device.address, protocol = proto, searching = true))
+
+            // ⑤ 订阅数据
+            var subscribed = 0
+            when (proto) {
+                Protocol.ATHENA -> {
+                    caps = Capabilities(eeg = true, optics = true, accel = true, gyro = true)
+                    if (subscribe(at, charMap[MuseUuids.CONTROL]!!)) subscribed++
+                    if (subscribe(at, charMap[MuseUuids.ATHENA_DATA1]!!)) subscribed++
+                    charMap[MuseUuids.ATHENA_DATA2]?.let { if (subscribe(at, it)) subscribed++ }
+                }
+                Protocol.LEGACY -> {
+                    val eegChars = MuseUuids.LEGACY_EEG_CHANNELS.mapNotNull { charMap[it] }
+                    if (eegChars.size < 5) throw IllegalStateException(str(R.string.err_eeg_chars_fmt, eegChars.size))
+                    caps = Capabilities(
+                        eeg = true,
+                        accel = charMap.containsKey(MuseUuids.ACCELEROMETER),
+                        gyro = charMap.containsKey(MuseUuids.GYRO),
+                        ppg = charMap.containsKey(MuseUuids.PPG1),
+                        telemetry = charMap.containsKey(MuseUuids.TELEMETRY),
+                    )
+                    charMap[MuseUuids.TELEMETRY]?.let { if (subscribe(at, it)) subscribed++ }
+                    if (caps.accel && wantAccel) charMap[MuseUuids.ACCELEROMETER]?.let { if (subscribe(at, it)) subscribed++ }
+                    if (caps.gyro && wantGyro) charMap[MuseUuids.GYRO]?.let { if (subscribe(at, it)) subscribed++ }
+                    if (caps.ppg && wantPpg) {
+                        if (subscribe(at, charMap[MuseUuids.PPG1]!!)) subscribed++
+                        if (subscribe(at, charMap[MuseUuids.PPG2]!!)) subscribed++
+                        if (subscribe(at, charMap[MuseUuids.PPG3]!!)) subscribed++
+                    }
+                    for (c in eegChars) if (subscribe(at, c)) subscribed++
+                    if (subscribe(at, charMap[MuseUuids.CONTROL]!!)) subscribed++
+                }
+            }
+            if (subscribed == 0) throw IllegalStateException(str(R.string.err_no_subscribe))
+            listener.onCapabilities(caps)
+            ensureLive(at)
+
+            // ⑥ 初始化与开流
+            resetStreamState()
+            when (proto) {
+                Protocol.ATHENA -> {
+                    if (lightOff) { sendCommand(at, "L0"); delay(150) }
+                    sendCommand(at, "v6"); delay(200)
+                    sendCommand(at, "s"); delay(200)
+                    sendCommand(at, "h"); delay(200)
+                    sendCommand(at, normalizedPreset(proto)); delay(200)
+                    sendCommand(at, "dc001"); delay(60)
+                    sendCommand(at, "dc001"); delay(100)
+                    if (lowLatency) { sendCommand(at, "L1"); delay(100) }
+                    startStream(at) { sendCommand(at, "s") }
+                    delay(250)
+                }
+                Protocol.LEGACY -> {
+                    sendCommand(at, normalizedPreset(proto)); delay(250)
+                    sendCommand(at, "v1"); delay(200)
+                    sendCommand(at, "s"); delay(200)   // 状态查询（回复含电量 bp）
+                    startStream(at) { sendCommand(at, "d") }   // 开始数据流
+                    delay(200)
+                }
+            }
+            ensureLive(at)
+
+            at.streaming = true
+            at.streamingAtMs = System.currentTimeMillis()
+            lastDataMs = at.streamingAtMs
+            setStateIf(gen, ConnState(ConnStatus.STREAMING, targetName, device.address, protocol = proto))
+            if (retry > 0 && prevDropMs > 0) {
+                listener.onLog(
+                    str(R.string.log_reconnected_fmt, retry, ((at.streamingAtMs - prevDropMs) / 1000).toInt()),
+                    LogKind.OK,
+                )
+            }
+
+            // ⑦ 数据流期间：看门狗盯着，直到断开
+            val watchJob = scope?.launch { watchdog(at) }
+            try {
+                at.lost.await()
+            } finally {
+                watchJob?.cancel()
+            }
+            if (!alive(gen)) throw Stopped()
+            // 「中断了多久」从最后一个数据包算起，而不是从 App 发现断线算起：
+            // 链路还在但头环已经不发包时，看门狗要十几秒后才发现，这段时间同样是中断。
+            // 被中止（例如手机蓝牙被关闭）时没有记录时刻，就以现在为准——
+            // 否则新一轮重连会把 0 当成起点，误以为早已过了积极搜索的阶段
+            val since = if (at.dataUntilMs > 0L) at.dataUntilMs else at.lostAtMs
+            return if (since > 0L) since else System.currentTimeMillis()
+        } finally {
+            if (session === at) endAttempt(at) else at.close()
+        }
+    }
+
+    /**
+     * 正式开流。配置过程中头环可能已经吐过一小段数据（中间的「开始 / 暂停」命令），
+     * 那一段不采用：从这一刻起收到的数据才算数，时间戳也从这里重新起算——
+     * 否则开头这一小段会被当成「数据停了一秒」，之后两三秒的时间戳都被拉歪，还会出现倒退
+     */
+    private fun startStream(at: Attempt, send: () -> Unit) {
+        resetStreamState()
+        at.dataOn = true
+        send()
+    }
+
+    /** 每个等待点之后调用：被中止 → [Stopped]；链路已断 → 记为一次失败 */
+    private fun ensureLive(at: Attempt) {
+        if (!alive(at.gen)) throw Stopped()
+        if (at.lost.isCompleted) {
+            if (at.aborted) throw Stopped()
+            throw IllegalStateException(failureText(at))
+        }
+    }
+
+    /** 连接阶段的失败原因：区分「没连上」与「连上后马上又断开」 */
+    private fun failureText(at: Attempt): String =
+        if (at.everConnected) str(R.string.link_up_then_down_fmt, causeText(at, at.endStatus))
+        else causeText(at, at.endStatus)
+
+    /**
+     * 断开原因的大白话。状态码 0 的本义是「本 App 调用了断开、系统正常回报」；
+     * 但 App 没发起断开时系统也可能回 0（对端正常关闭，或刚连上就被拆掉），
+     * 这时不能记成「App 断的」或「手机断的」，如实写成系统没给原因
+     */
+    private fun causeText(at: Attempt, status: Int): String =
+        if (status == 0 && !at.selfClosed) str(R.string.gatt_no_reason) else describeGattStatus(status)
+
+    /** 链路已断开（系统回调上报，或看门狗兜底）：记原因、唤醒等待方、释放连接。重复调用无副作用 */
+    private fun linkLost(at: Attempt, status: Int) {
+        if (!at.handled.compareAndSet(false, true)) return
+        at.endStatus = status
+        at.lostAtMs = System.currentTimeMillis()
+        at.dataUntilMs = if (at.streaming) maxOf(lastDataMs, at.streamingAtMs) else 0L
+        val wasStreaming = at.streaming
+        at.streaming = false
+        if (session === at) session = null
+        if (wasStreaming) logDrop(at, status)
+        at.wake(R_LINK_LOST)
+        at.close()
+        at.lost.complete(Unit)
+    }
+
+    /** 把一次意外断线写进日志：谁断的、断了多久、断开前的信号与电量，再给一句推断 */
+    private fun logDrop(at: Attempt, status: Int) {
+        if (at.selfClosed) return         // 看门狗已经写过「数据中断」
+        val why = causeText(at, status)
+        val up = hms(System.currentTimeMillis() - at.streamingAtMs)
+        val rssi = at.lastRssi
+        val batt = lastBattery
+        listener.onLog(
+            if (rssi != Int.MIN_VALUE) {
+                str(
+                    R.string.log_link_lost_fmt, why, up, rssi,
+                    if (batt >= 0) "$batt%" else str(R.string.unknown),
+                )
+            } else {
+                str(R.string.log_link_lost_bare_fmt, why, up)
+            },
+            LogKind.ERROR,
+        )
+        when (LinkStatus.classify(status)) {
+            LinkEnd.SIGNAL_LOST -> if (rssi != Int.MIN_VALUE) {
+                listener.onLog(
+                    if (rssi >= RSSI_STRONG_DBM) str(R.string.hint_drop_strong_fmt, rssi)
+                    else str(R.string.hint_drop_weak_fmt, rssi),
+                    LogKind.WARN,
+                )
+            }
+            LinkEnd.HEADBAND -> listener.onLog(str(R.string.hint_drop_headband), LogKind.WARN)
+            else -> {}
+        }
+    }
+
+    private fun hms(ms: Long): String {
+        val total = ms / 1000
+        val h = total / 3600
+        val m = (total % 3600) / 60
+        val s = total % 60
+        return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+        else String.format(Locale.US, "%02d:%02d", m, s)
+    }
+
+    /** 数据流期间的看门狗：定期读信号；停流先唤醒一次，长时间没数据就断开重连 */
+    private suspend fun watchdog(at: Attempt) {
+        var rssiTick = 0
+        var nudgedForData = 0L      // 已经针对哪个「最后数据时刻」唤醒过，避免同一次停滞反复发命令
+        while (true) {
+            delay(2000L)
+            if (session !== at || !at.streaming) break
+            if (++rssiTick >= 2) {           // 每 4 秒读一次信号强度
+                rssiTick = 0
+                try { at.gatt.readRemoteRssi() } catch (_: Exception) {}
+            }
+            val idle = System.currentTimeMillis() - lastDataMs
+            if (idle > WATCHDOG_DROP_MS) {
+                listener.onError(str(R.string.log_no_data_fmt, (idle / 1000).toInt()))
+                at.selfClosed = true
+                try { at.gatt.disconnect() } catch (_: Exception) {}
+                // 蓝牙服务异常时可能永远等不到「已断开」回调：兜底 3 秒后按已断开处理，
+                // 否则会卡在「数据流正常」里再也不重连
+                withTimeoutOrNull(DROP_CONFIRM_MS) { at.lost.await() }
+                linkLost(at, LinkStatus.NO_CALLBACK)
+                break
+            } else if (idle > WATCHDOG_STALL_MS && nudgedForData != lastDataMs) {
+                nudgedForData = lastDataMs
+                listener.onLog(str(R.string.log_stall_fmt, (idle / 1000).toInt()), LogKind.WARN)
+                // 数据已经断了这么久，这一段的样本是真的没了：时间戳从这里重新起算。
+                // 数据恢复后 CSV 里留下一段真实的空档；不这样的话，之后所有样本的时间都会
+                // 被整体挤前（看起来像没有断过），和同一行里按手机时间写的事件标记对不上
+                resetStreamState()
+                when (at.protocol) {
+                    Protocol.ATHENA -> { sendCommand(at, "dc001"); delay(60); sendCommand(at, "s") }
+                    Protocol.LEGACY -> sendCommand(at, "d")
+                    null -> {}
+                }
+            }
+        }
+    }
+
+    /** 连上后延迟 300ms 再读设备信息（立刻读在多数手机上会直接报 133）；
+     *  从第 2 次重连起先清一次系统缓存——这是 133 死循环最常见的解法 */
+    private suspend fun discoverLater(at: Attempt) {
+        delay(300)
+        if (session !== at) return
+        if (at.retry >= 2) refreshGattCache(at.gatt)
+        repeat(3) {
+            if (session !== at || at.lost.isCompleted) return
+            val ok = try { at.gatt.discoverServices() == true } catch (_: Exception) { false }
+            if (ok) return
+            delay(300)
+        }
+        at.services.complete(R_DISCOVER_START)
+    }
+
+    /** 系统蓝牙状态码 → 大白话（随应用语言；括号里保留原始码，报障时便于对照） */
     private fun describeGattStatus(s: Int): String = when (s) {
         0 -> str(R.string.gatt_ok)
-        5 -> str(R.string.gatt_insufficient_enc)
+        3 -> str(R.string.gatt_write_denied)
+        5, 15, 143 -> str(R.string.gatt_insufficient_enc_fmt, s)
         8 -> str(R.string.gatt_timeout)
-        13 -> str(R.string.gatt_conn_fail)
-        16 -> str(R.string.gatt_busy)
         19 -> str(R.string.gatt_remote_closed)
         22 -> str(R.string.gatt_local_closed)
-        34 -> str(R.string.gatt_cancelled)
-        59 -> str(R.string.gatt_auto_na)
-        62 -> str(R.string.gatt_full)
+        62 -> str(R.string.gatt_conn_fail)
         133 -> str(R.string.gatt_133)
+        135 -> str(R.string.gatt_135)
+        147 -> str(R.string.gatt_conn_timeout_fmt, s)
         257 -> str(R.string.gatt_257)
-        else -> "status=$s"
+        LinkStatus.NO_CALLBACK -> str(R.string.link_lost_no_callback)
+        else -> str(R.string.gatt_other_fmt, s)
     }
 
-    /** 清除系统 GATT 缓存（反射调用隐藏 API，失败忽略）；可解决 133 循环 */
-    private fun refreshGattCache(g: BluetoothGatt?) {
-        if (g == null) return
+    /** 清除系统里缓存的设备信息（隐藏 API，失败忽略） */
+    private fun refreshGattCache(g: BluetoothGatt) {
         try {
             val m = BluetoothGatt::class.java.getMethod("refresh")
             m.isAccessible = true
@@ -321,238 +1020,94 @@ class MuseBle(private val context: Context, private val listener: Listener) {
         }
     }
 
-    private fun setState(s: ConnState) {
-        currentState = s
-        listener.onState(s)
-    }
+    // ====================== 连接：探测头环是否在线 ======================
 
-    private suspend fun runConnectionLoop(initialDevice: BluetoothDevice) {
-        var device = initialDevice
-        var attempt = 0
-        while (shouldStayConnected) {
-            var lastError: String? = null
-            try {
-                setState(
-                    if (attempt == 0) ConnState(ConnStatus.CONNECTING, targetName, device.address)
-                    else ConnState(ConnStatus.RECONNECTING, targetName, device.address, attempt = attempt)
-                )
-                connectOnce(device, attempt)
-                // 正常返回 = 连接已断开
-            } catch (e: Exception) {
-                lastError = e.message ?: e.javaClass.simpleName
-                Log.w(TAG, "connection error", e)
-                listener.onLog(str(R.string.log_failed_fmt, lastError!!), LogKind.ERROR)
-            } finally {
-                if (shouldStayConnected && autoReconnect) refreshGattCache(gatt)
-                closeGatt()
-                streaming = false
-            }
-            if (!shouldStayConnected) break
-            if (!autoReconnect) break
-            attempt++
-            val backoff = BACKOFF_S[minOf(attempt - 1, BACKOFF_S.size - 1)]
-            setState(
-                ConnState(
-                    ConnStatus.RECONNECTING, targetName, device.address,
-                    attempt = attempt,
-                    message = (lastError?.let { "$it · " } ?: "") + str(R.string.log_backoff_fmt, backoff),
-                )
-            )
-            // 连续失败且知道设备名：重新扫描刷新地址
-            if (attempt >= 3 && targetName != null) {
-                val refreshed = refreshAddress(targetName!!)
-                if (refreshed != null && refreshed != device.address) {
-                    val a = adapter
-                    if (a != null) {
-                        val remote = try { a.getRemoteDevice(refreshed) } catch (_: IllegalArgumentException) { null }
-                        if (remote != null) {
-                            device = remote
-                            targetAddress = refreshed
-                            continue
-                        }
-                    }
-                }
-            }
-            delay(backoff * 1000L)
-        }
-        setState(ConnState(ConnStatus.DISCONNECTED, name = targetName, address = targetAddress))
-    }
-
-    /** 单次完整连接周期；挂起直到连接断开或失败抛异常 */
-    private suspend fun connectOnce(device: BluetoothDevice, attempt: Int) {
-        val lost = CompletableDeferred<Unit>()
-        connectionLost = lost
-        val svc = CompletableDeferred<Int>()
-        servicesDeferred = svc
-        lastDataMs = System.currentTimeMillis()
-        controlChar = null
-        controlAssembler.reset()
-        caps = Capabilities()
-
-        val auto = attempt >= 3   // 多次失败后改用后台自动连接（部分系统更稳定）
-        val g = device.connectGatt(context, auto, gattCallback, BluetoothDevice.TRANSPORT_LE)
-            ?: throw IllegalStateException(str(R.string.err_connect_gatt))
-        gatt = g
-        listener.onLog(
-            if (auto) str(R.string.log_connect_bg_fmt, device.address, attempt + 1)
-            else str(R.string.log_connect_fmt, device.address, attempt + 1),
-            LogKind.INFO,
+    /**
+     * 断线后扫一小会儿，看头环是否还在广播。
+     * 带过滤条件的扫描在锁屏时也允许；结果只在状态变化时写日志。
+     */
+    private suspend fun probeAdvertising(address: String, name: String?): Probe {
+        val a = adapter ?: return Probe.NONE
+        if (!a.isEnabled || !hasScanPermission()) return Probe.NONE
+        val scanner = a.bluetoothLeScanner ?: return Probe.NONE
+        awaitScanSlot()
+        val done = CompletableDeferred<Probe>()
+        val filters = listOf(
+            ScanFilter.Builder().setDeviceAddress(address).build(),
+            ScanFilter.Builder().setServiceUuid(ParcelUuid(MuseUuids.ADVERTISED_SERVICE)).build(),
         )
-        // 关键：不在此处调用 discoverServices —— 等 onConnectionStateChange(STATE_CONNECTED)
-        // 回调后延迟触发，否则多数手机直接 GATT 133 失败循环
-
-        val status = withTimeoutOrNull(if (auto) 30000L else 15000L) { svc.await() }
-        servicesDeferred = null
-        if (status == null) throw IllegalStateException(str(R.string.err_conn_timeout))
-        if (status != BluetoothGatt.GATT_SUCCESS) {
-            throw IllegalStateException(str(R.string.err_services_fmt, describeGattStatus(status)))
-        }
-        listener.onLog(str(R.string.log_services_done), LogKind.OK)
-
-        // Athena 数据帧较长，协商更大 MTU（尽力而为）
-        requestMtuSafe(g)
-
-        // 探测协议
-        val charMap = HashMap<UUID, BluetoothGattCharacteristic>()
-        for (s in g.services) for (c in s.characteristics) charMap[c.uuid] = c
-        val proto = when {
-            charMap.containsKey(MuseUuids.ATHENA_DATA1) -> Protocol.ATHENA
-            charMap.containsKey(MuseUuids.EEG_TP9) -> Protocol.LEGACY
-            else -> {
-                shouldStayConnected = false
-                setState(
-                    ConnState(
-                        ConnStatus.DISCONNECTED, targetName, device.address,
-                        message = str(R.string.err_not_muse),
-                    )
-                )
-                return
+        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_BALANCED).build()
+        val cb = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult) {
+                val devAddress = try { result.device.address } catch (_: Exception) { return }
+                val n = try { result.scanRecord?.deviceName } catch (_: Exception) { null }
+                val hit = devAddress.equals(address, ignoreCase = true) ||
+                    (name != null && n != null && n == name)
+                if (hit) done.complete(Probe(tried = true, seen = true, result.rssi, devAddress, 0))
             }
-        }
-        protocol = proto
-        controlChar = charMap[MuseUuids.CONTROL] ?: throw IllegalStateException(str(R.string.err_no_control))
 
-        setState(ConnState(ConnStatus.CONNECTED, targetName, device.address, protocol = proto))
-
-        var subscribed = 0
-        when (proto) {
-            Protocol.ATHENA -> {
-                caps = Capabilities(eeg = true, optics = true, accel = true, gyro = true)
-                if (subscribe(charMap[MuseUuids.CONTROL]!!)) subscribed++
-                if (subscribe(charMap[MuseUuids.ATHENA_DATA1]!!)) subscribed++
-                charMap[MuseUuids.ATHENA_DATA2]?.let { if (subscribe(it)) subscribed++ }
+            override fun onBatchScanResults(results: MutableList<ScanResult>) {
+                for (r in results) onScanResult(0, r)
             }
-            Protocol.LEGACY -> {
-                val eegChars = MuseUuids.LEGACY_EEG_CHANNELS.mapNotNull { charMap[it] }
-                if (eegChars.size < 5) throw IllegalStateException(str(R.string.err_eeg_chars_fmt, eegChars.size))
-                caps = Capabilities(
-                    eeg = true,
-                    accel = charMap.containsKey(MuseUuids.ACCELEROMETER),
-                    gyro = charMap.containsKey(MuseUuids.GYRO),
-                    ppg = charMap.containsKey(MuseUuids.PPG1),
-                    telemetry = charMap.containsKey(MuseUuids.TELEMETRY),
-                )
-                charMap[MuseUuids.TELEMETRY]?.let { if (subscribe(it)) subscribed++ }
-                if (caps.accel && wantAccel) charMap[MuseUuids.ACCELEROMETER]?.let { if (subscribe(it)) subscribed++ }
-                if (caps.gyro && wantGyro) charMap[MuseUuids.GYRO]?.let { if (subscribe(it)) subscribed++ }
-                if (caps.ppg && wantPpg) {
-                    if (subscribe(charMap[MuseUuids.PPG1]!!)) subscribed++
-                    if (subscribe(charMap[MuseUuids.PPG2]!!)) subscribed++
-                    if (subscribe(charMap[MuseUuids.PPG3]!!)) subscribed++
-                }
-                for (c in eegChars) if (subscribe(c)) subscribed++
-                if (subscribe(charMap[MuseUuids.CONTROL]!!)) subscribed++
-            }
-        }
-        if (subscribed == 0) throw IllegalStateException(str(R.string.err_no_subscribe))
-        listener.onCapabilities(caps)
 
-        // ---- 初始化与开流 ----
-        resetStreamState()
-        when (proto) {
-            Protocol.ATHENA -> {
-                if (lightOff) { sendCommand("L0"); delay(150) }
-                sendCommand("v6"); delay(200)
-                sendCommand("s"); delay(200)
-                sendCommand("h"); delay(200)
-                sendCommand(normalizedPreset(proto)); delay(200)
-                sendCommand("dc001"); delay(60)
-                sendCommand("dc001"); delay(100)
-                if (lowLatency) { sendCommand("L1"); delay(100) }
-                sendCommand("s"); delay(250)
-            }
-            Protocol.LEGACY -> {
-                sendCommand(normalizedPreset(proto)); delay(250)
-                sendCommand("v1"); delay(200)
-                sendCommand("s"); delay(200)   // 状态查询（回复含电量 bp）
-                sendCommand("d")               // 开始数据流
-                delay(200)
-            }
-        }
-
-        streaming = true
-        lastDataMs = System.currentTimeMillis()
-        setState(ConnState(ConnStatus.STREAMING, targetName, device.address, protocol = proto))
-
-        // ---- 看门狗，直到断开 ----
-        val watchJob = scope?.launch {
-            var rssiTick = 0
-            while (true) {
-                delay(2000L)
-                if (!streaming) break   // 连接已切换/断开，停止本看门狗
-                if (++rssiTick >= 2) {   // 每 4 秒读一次信号强度
-                    rssiTick = 0
-                    try { g.readRemoteRssi() } catch (_: Exception) {}
-                }
-                val idle = System.currentTimeMillis() - lastDataMs
-                if (idle > WATCHDOG_DROP_MS) {
-                    listener.onError(str(R.string.log_no_data_fmt, (idle / 1000).toInt()))
-                    try { g.disconnect() } catch (_: Exception) {}
-                    break
-                } else if (idle > WATCHDOG_STALL_MS) {
-                    when (protocol) {
-                        Protocol.ATHENA -> { sendCommand("dc001"); delay(60); sendCommand("s") }
-                        Protocol.LEGACY -> sendCommand("d")
-                        null -> {}
-                    }
-                }
+            override fun onScanFailed(errorCode: Int) {
+                done.complete(Probe(tried = false, seen = false, error = errorCode))
             }
         }
         try {
-            lost.await()
-        } finally {
-            watchJob?.cancel()
-            streaming = false
+            scanner.startScan(filters, settings, cb)
+        } catch (e: Exception) {
+            Log.w(TAG, "probe startScan", e)
+            return Probe(tried = false, seen = false, error = -1)
         }
+        val r = withTimeoutOrNull(ReconnectPolicy.PROBE_MS) { done.await() }
+        try { scanner.stopScan(cb) } catch (_: Exception) {}
+        return r ?: Probe(tried = true, seen = false)     // 扫满了没看到 = 不在线
     }
 
-    private suspend fun requestMtuSafe(g: BluetoothGatt) {
+    /** 安卓限制 30 秒内最多启动 5 次扫描：离上次启动太近就等一等 */
+    private suspend fun awaitScanSlot() {
+        val since = SystemClock.elapsedRealtime() - lastScanStartMs
+        if (since in 0 until MIN_SCAN_INTERVAL_MS) delay(MIN_SCAN_INTERVAL_MS - since)
+        lastScanStartMs = SystemClock.elapsedRealtime()
+    }
+
+    // ====================== 配置步骤 ======================
+
+    private suspend fun requestMtuSafe(at: Attempt) {
+        if (at.closed) return
         val d = CompletableDeferred<Int>()
-        mtuDeferred = d
-        val ok = try { g.requestMtu(185) } catch (e: Exception) { false }
-        if (!ok) { mtuDeferred = null; return }
+        at.mtu = d
+        val ok = try { at.gatt.requestMtu(185) } catch (e: Exception) { false }
+        if (!ok) { at.mtu = null; return }
         withTimeoutOrNull(3000L) { d.await() }
-        mtuDeferred = null
+        at.mtu = null
     }
 
     /** 开启特征 notify（写 CCCD 并等待完成）；返回是否发起成功 */
-    private suspend fun subscribe(c: BluetoothGattCharacteristic): Boolean {
-        val g = gatt ?: return false
-        try { g.setCharacteristicNotification(c, true) } catch (_: Exception) {}
+    private suspend fun subscribe(at: Attempt, c: BluetoothGattCharacteristic): Boolean {
+        if (at.closed) return false
+        try { at.gatt.setCharacteristicNotification(c, true) } catch (_: Exception) {}
         val cccd = c.getDescriptor(MuseUuids.CCCD) ?: return false
         val d = CompletableDeferred<Int>()
-        descDeferred = d
-        val initiated = if (Build.VERSION.SDK_INT >= 33) {
-            g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatusCodes.SUCCESS
-        } else {
-            @Suppress("DEPRECATION")
-            cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-            @Suppress("DEPRECATION")
-            g.writeDescriptor(cccd)
+        at.descriptor = d
+        val initiated = try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                at.gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
+                    BluetoothStatusCodes.SUCCESS
+            } else {
+                @Suppress("DEPRECATION")
+                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                @Suppress("DEPRECATION")
+                at.gatt.writeDescriptor(cccd)
+            }
+        } catch (e: Exception) {
+            false
         }
-        if (!initiated) { descDeferred = null; return false }
+        if (!initiated) { at.descriptor = null; return false }
         val st: Int? = withTimeoutOrNull(5000L) { d.await() }
-        descDeferred = null
+        at.descriptor = null
+        ensureLive(at)
         if (st == null) listener.onLog(str(R.string.log_sub_timeout_fmt, c.uuid.toString()), LogKind.WARN)
         else if (st != BluetoothGatt.GATT_SUCCESS) {
             listener.onLog(
@@ -577,9 +1132,9 @@ class MuseBle(private val context: Context, private val listener: Listener) {
     }
 
     /** 写控制命令；调用方需自行保证 ≥50ms 间隔（限速不阻塞超过 50ms） */
-    fun sendCommand(cmd: String) {
-        val g = gatt ?: return
-        val c = controlChar ?: return
+    private fun sendCommand(at: Attempt, cmd: String) {
+        if (at.closed || at.lost.isCompleted) return
+        val c = at.control ?: return
         val bytes = MuseProtocol.encodeCommand(cmd)
         val now = System.currentTimeMillis()
         val since = now - lastCmdMs
@@ -593,7 +1148,7 @@ class MuseBle(private val context: Context, private val listener: Listener) {
         lastCmdMs = System.currentTimeMillis()
         try {
             if (Build.VERSION.SDK_INT >= 33) {
-                val rc = g.writeCharacteristic(c, bytes, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                val rc = at.gatt.writeCharacteristic(c, bytes, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
                 if (rc != BluetoothStatusCodes.SUCCESS) {
                     listener.onLog(str(R.string.log_cmd_fail_fmt, cmd, rc), LogKind.ERROR)
                 }
@@ -603,7 +1158,7 @@ class MuseBle(private val context: Context, private val listener: Listener) {
                 @Suppress("DEPRECATION")
                 c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
                 @Suppress("DEPRECATION")
-                g.writeCharacteristic(c)
+                at.gatt.writeCharacteristic(c)
             }
         } catch (_: Exception) {
         }
@@ -612,56 +1167,47 @@ class MuseBle(private val context: Context, private val listener: Listener) {
 
     // ====================== GATT 回调 ======================
 
-    private val gattCallback = object : BluetoothGattCallback() {
-        override fun onServicesDiscovered(g: BluetoothGatt?, status: Int) {
-            servicesDeferred?.complete(status)
-            servicesDeferred = null
-        }
-
-        override fun onMtuChanged(g: BluetoothGatt?, mtu: Int, status: Int) {
-            mtuDeferred?.complete(mtu)
-        }
-
-        override fun onDescriptorWrite(g: BluetoothGatt?, descriptor: BluetoothGattDescriptor?, status: Int) {
-            descDeferred?.complete(status)
-        }
-
+    /** 每次连接尝试一个独立的回调对象：只认自己这一次 */
+    private fun callbackFor(at: Attempt) = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt?, status: Int, newState: Int) {
             Log.i(TAG, "conn state: status=$status newState=$newState")
+            if (session !== at) return          // 这一次已经被替换或关闭：残留回调直接丢弃
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                if (at.lost.isCompleted) return
+                at.everConnected = true
+                // 静候阶段是系统后台连接把链路连上的：这时 App 可能没有持有唤醒锁，接下来要读设备信息、
+                // 开数据流，先标记「正在找/配头环」让前台服务把锁拿回来，免得手机又睡过去
+                if (at.auto) setStateIf(at.gen, currentState.copy(searching = true))
+                // 唤醒正在等「链路连上」的那一方——不唤醒它会白等到超时才往下走
+                at.connected.complete(Unit)
                 listener.onLog(str(R.string.log_gatt_connected), LogKind.OK)
-                // 延迟 300ms 再发现服务：多数手机立即调用会导致 133 失败；失败自动重试
-                scope?.launch {
-                    delay(300)
-                    repeat(3) {
-                        val ok = try { g?.discoverServices() == true } catch (_: Exception) { false }
-                        if (ok) return@launch
-                        delay(300)
-                    }
-                    servicesDeferred?.completeExceptionally(
-                        IllegalStateException(str(R.string.err_discover_start)),
-                    )
-                    servicesDeferred = null
-                }
+                scope?.launch { discoverLater(at) }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                val desc = describeGattStatus(status)
-                listener.onLog(str(R.string.log_disconnected_fmt, desc), LogKind.ERROR)
-                servicesDeferred?.completeExceptionally(
-                    IllegalStateException(str(R.string.log_disconnected_fmt, desc)),
-                )
-                servicesDeferred = null
-                mtuDeferred?.complete(-1)
-                descDeferred?.complete(-1)
-                connectionLost?.complete(Unit)
+                linkLost(at, status)
             }
         }
 
+        override fun onServicesDiscovered(g: BluetoothGatt?, status: Int) {
+            at.services.complete(status)
+        }
+
+        override fun onMtuChanged(g: BluetoothGatt?, mtu: Int, status: Int) {
+            at.mtu?.complete(if (status == BluetoothGatt.GATT_SUCCESS) mtu else -1)
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt?, descriptor: BluetoothGattDescriptor?, status: Int) {
+            at.descriptor?.complete(status)
+        }
+
         override fun onReadRemoteRssi(g: BluetoothGatt?, rssi: Int, status: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS) listener.onRssi(rssi)
+            if (session === at && status == BluetoothGatt.GATT_SUCCESS) {
+                at.lastRssi = rssi
+                listener.onRssi(rssi)
+            }
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt?, c: BluetoothGattCharacteristic?, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
+            if (session === at && status != BluetoothGatt.GATT_SUCCESS) {
                 listener.onLog(str(R.string.log_write_fail_fmt, describeGattStatus(status)), LogKind.ERROR)
             }
         }
@@ -671,27 +1217,39 @@ class MuseBle(private val context: Context, private val listener: Listener) {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
-            handleNotify(characteristic.uuid, value)
+            // 只收本次连接的数据；被替换或已关闭的旧连接发来的残留一律丢弃
+            if (session === at) handleNotify(at, characteristic.uuid, value)
         }
 
         @Deprecated("Deprecated in Java")
         @Suppress("DEPRECATION")
         override fun onCharacteristicChanged(g: BluetoothGatt?, characteristic: BluetoothGattCharacteristic?) {
+            if (session !== at) return
             val v = characteristic?.value ?: return
-            handleNotify(characteristic.uuid, v)
+            handleNotify(at, characteristic.uuid, v)
         }
     }
 
     // ====================== 数据分发 ======================
 
-    private fun handleNotify(uuid: UUID, data: ByteArray) {
+    private fun handleNotify(at: Attempt, uuid: UUID, data: ByteArray) {
         if (data.isEmpty()) return
-        lastDataMs = System.currentTimeMillis()
+        if (uuid != MuseUuids.CONTROL) {
+            // 正式开流之前收到的数据不采用（见 startStream）
+            if (!at.dataOn) return
+            // 控制通道的应答不算「有数据」：头环已经不发数据、却仍在应答命令时（旧版就是这样），
+            // 看门狗会被这些应答一次次重置，只提示「数据停了」却永远不重连，界面还显示「数据流正常」
+            lastDataMs = System.currentTimeMillis()
+        }
         try {
             when {
                 MuseUuids.isAthenaData(uuid) -> onAthenaData(data)
                 uuid == MuseUuids.CONTROL -> onControl(data)
-                uuid == MuseUuids.TELEMETRY -> listener.onTelemetry(MuseProtocol.decodeLegacyTelemetry(data))
+                uuid == MuseUuids.TELEMETRY -> {
+                    val t = MuseProtocol.decodeLegacyTelemetry(data)
+                    if (t.batteryPercent in 0f..100f) lastBattery = t.batteryPercent.toInt()
+                    listener.onTelemetry(t)
+                }
                 uuid == MuseUuids.ACCELEROMETER -> onLegacyImu(data, isAcc = true)
                 uuid == MuseUuids.GYRO -> onLegacyImu(data, isAcc = false)
                 uuid == MuseUuids.PPG1 -> onLegacyPpg(0, data)
@@ -744,7 +1302,10 @@ class MuseBle(private val context: Context, private val listener: Listener) {
                     }
                     MuseProtocol.SensorCfg.KIND_BATTERY -> {
                         val pct = MuseProtocol.decodeAthenaBattery(block.payload)
-                        if (pct >= 0) listener.onBattery(pct)
+                        if (pct >= 0) {
+                            lastBattery = pct
+                            listener.onBattery(pct)
+                        }
                     }
                     else -> {}
                 }
@@ -840,7 +1401,10 @@ class MuseBle(private val context: Context, private val listener: Listener) {
                 hardware = opt("hw") ?: deviceInfo.hardware,
                 preset = opt("ps") ?: deviceInfo.preset,
             )
-            json.optInt("bp", -1).takeIf { it >= 0 }?.let { listener.onBattery(it) }
+            json.optInt("bp", -1).takeIf { it >= 0 }?.let {
+                lastBattery = it
+                listener.onBattery(it)
+            }
         } catch (_: Exception) {
             // 非 JSON 回复，忽略
         }
@@ -852,27 +1416,5 @@ class MuseBle(private val context: Context, private val listener: Listener) {
         legacyEegLastTm = -1; legacyEegSampleIndex = 0
         legacyPpgLastTm = -1; legacyPpgSampleIndex = 0
         for (i in legacyEegArrival.indices) legacyEegArrival[i] = Double.MAX_VALUE
-    }
-
-    /** 按设备名重新扫描以刷新地址（应对随机地址变化） */
-    private suspend fun refreshAddress(name: String): String? {
-        val a = adapter ?: return null
-        if (!a.isEnabled) return null
-        val scanner = a.bluetoothLeScanner ?: return null
-        val found = CompletableDeferred<String?>()
-        val cb = object : ScanCallback() {
-            override fun onScanResult(callbackType: Int, result: ScanResult) {
-                val n = result.scanRecord?.deviceName ?: result.device.name
-                if (n != null && n == name) found.complete(result.device.address)
-            }
-        }
-        try {
-            scanner.startScan(null, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_POWER).build(), cb)
-        } catch (_: Exception) {
-            return null
-        }
-        val addr = withTimeoutOrNull(8000L) { found.await() }
-        try { scanner.stopScan(cb) } catch (_: Exception) {}
-        return addr
     }
 }

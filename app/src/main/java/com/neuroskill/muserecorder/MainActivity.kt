@@ -45,6 +45,18 @@ class MainActivity : AppCompatActivity() {
         requestBlePermissions()
     }
 
+    override fun onStart() {
+        super.onStart()
+        MuseHub.onAppForeground(true)
+        // 上次带着连接被系统结束时，重新打开 App 会自动接着连
+        MuseHub.maybeResumeAfterRestart(fromService = false)
+    }
+
+    override fun onStop() {
+        MuseHub.onAppForeground(false)
+        super.onStop()
+    }
+
     private fun switchTo(f: Fragment) {
         supportFragmentManager.beginTransaction()
             .replace(R.id.container, f)

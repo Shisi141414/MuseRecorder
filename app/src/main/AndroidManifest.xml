@@ -55,6 +55,8 @@
                 android:value="true" />
         </service>
 
+        <!-- 蓝牙开关广播的兜底。新系统只把这条广播发给运行时注册的接收器（见 MuseHub.init），
+            清单里这一个只在个别系统上才起作用；被它拉起进程时 App 尚未初始化，不做任何事 -->
         <receiver
             android:name=".core.BluetoothStateReceiver"
             android:exported="false">

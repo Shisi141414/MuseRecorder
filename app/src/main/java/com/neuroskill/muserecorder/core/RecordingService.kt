@@ -112,11 +112,16 @@ class RecordingService : LifecycleService() {
         }
     }
 
-    /** 流式传输或录制期间持有部分唤醒锁，防止锁屏后 CPU 休眠丢数据 */
+    /**
+     * 数据流、录制或「正在找头环」期间持有部分唤醒锁，防止锁屏后 CPU 休眠：
+     * 一旦休眠，重连循环里的等待会被无限拖长，等用户回到手机上时头环早已自动关机。
+     * 进入静候阶段（没在录制）后不再持锁，靠系统后台连接等头环重新出现。
+     */
     private fun syncWakeLock() {
-        val streaming = MuseHub.conn.value.status == ConnStatus.STREAMING
+        val s = MuseHub.conn.value
+        val streaming = s.status == ConnStatus.STREAMING
         val recording = MuseHub.recorder.isRecording
-        if (streaming || recording) acquireWakeLock() else releaseWakeLock()
+        if (streaming || recording || s.searching) acquireWakeLock() else releaseWakeLock()
     }
 
     private fun buildNotification(): Notification {

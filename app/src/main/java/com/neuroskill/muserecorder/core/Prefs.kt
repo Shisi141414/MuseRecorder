@@ -57,6 +57,19 @@ class Prefs(context: Context) {
         get() = sp.getString("lastDeviceAddress", "") ?: ""
         set(v) = sp.edit { putString("lastDeviceAddress", v) }
 
+    /**
+     * 用户希望保持连接（还没主动断开）。App 带着连接被系统结束时这个值会留着，
+     * 重启后据此自动恢复。同步写入：进程随时可能被结束。
+     */
+    var wantConnected: Boolean
+        get() = sp.getBoolean("wantConnected", false)
+        set(v) { sp.edit().putBoolean("wantConnected", v).commit() }
+
+    /** 上面为 true 期间的最近一次心跳（标准时间，毫秒），用来判断中断发生在多久之前 */
+    var lastAliveMs: Long
+        get() = sp.getLong("lastAliveMs", 0L)
+        set(v) = sp.edit { putLong("lastAliveMs", v) }
+
     /** 事件预设列表（逗号安全：用 \u0001 分隔存储） */
     fun eventPresets(defaults: List<String>): List<String> {
         val raw = sp.getString("eventPresets", null)

@@ -43,6 +43,37 @@ class CorrectorAndQualityTest {
         assertEquals(36.0 / 256.0, ts[0], 0.01)
     }
 
+    @Test
+    fun `rls never steps backwards after a stall`() {
+        // Athena 的包每包 4 个样本：先正常来 50 包，然后停 2 秒，再恢复。
+        // 停顿会把拟合线拉歪，但输出不许出现倒退（CSV 的行必须按时间排）
+        val corr = MuseProtocol.RlsCorrector(256.0, 0.0)
+        val ts = DoubleArray(4)
+        var last = Double.NEGATIVE_INFINITY
+        var host = 0.0
+        var backwards = 0
+        for (i in 0 until 600) {
+            if (i == 50) host += 2.0
+            corr.timestamps(4, host, ts)
+            for (t in ts) {
+                if (t <= last) backwards++
+                last = t
+            }
+            host += 4.0 / 256.0
+        }
+        assertEquals("timestamps must never go backwards", 0, backwards)
+    }
+
+    @Test
+    fun `rls first packet is spaced at the nominal rate`() {
+        val corr = MuseProtocol.RlsCorrector(256.0, 1000.0)
+        val ts = DoubleArray(4)
+        corr.timestamps(4, 1000.0, ts)
+        assertEquals(1000.0, ts[0], 1e-9)
+        assertEquals(1.0 / 256.0, ts[1] - ts[0], 1e-5)
+        assertEquals(3.0 / 256.0, ts[3] - ts[0], 2e-5)
+    }
+
     private fun sine(freqHz: Double, amp: Double, n: Int = 256, rate: Int = 256): FloatArray =
         FloatArray(n) { (amp * kotlin.math.sin(2 * Math.PI * freqHz * it / rate)).toFloat() }
 

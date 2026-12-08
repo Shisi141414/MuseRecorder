@@ -3,7 +3,7 @@
 **[English](README.en.md)** | 中文
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v1.5.0-blue)](https://github.com/Shisi141414/MuseRecorder/releases)
+[![Release](https://img.shields.io/badge/release-v1.9.0-blue)](https://github.com/Shisi141414/MuseRecorder/releases)
 
 > 独立社区作品，与 InterAxon Inc.（Muse 品牌方）无隶属关系；"Muse" 是 InterAxon Inc. 的商标。
 > 作者：韩浩琦 (Han Haoqi)
@@ -29,15 +29,25 @@ Android 原生应用：连接 **Muse S (Gen 2 / Athena)** 及 Muse 2016 / Muse 2
 | 电量/遥测 | 电量百分比（图标分色 60–100 绿 / 20–59 琥珀 / 0–19 红）；旧款另有电压与温度 |
 | 数据记录 | CSV：EEG(µV, 256 Hz)、加速度计/陀螺仪(52 Hz)、PPG/光学(64 Hz)、电量、HSI 列 |
 | 事件标注 | 总览 4 键 + 记录页 9 键（可改名）+ 自定义文本；断线/恢复自动标记 |
-| 稳定性 | 前台服务、唤醒锁、数据看门狗、指数退避自动重连、GATT 缓存清理、后台连接模式 |
+| 稳定性 | 前台服务、唤醒锁、数据看门狗；断线后先确认头环是否还在线，5 分钟内快速重连，之后静候头环重新出现 |
 | 文件管理 | 最近 15 条 + 全量浏览（搜索 + 今天/近7天/近30天筛选），分享/删除 |
-| 连接日志 | 最新在前 20 条，四色分类（成功/状态/失败/信息），排障友好 |
+| 连接日志 | 最新在前 20 条，四色分类（成功/状态/失败/信息）；自动保存到 `Download/MuseRecorder/connection-log.txt`，重启后保留 |
 | 多语言 | 简体中文 / English，界面与日志同步切换 |
 
 ## 下载安装
 
-从 [Releases](https://github.com/Shisi141414/MuseRecorder/releases) 下载最新 APK（`MuseRecorder-v1.5.0.apk`），
+从 [Releases](https://github.com/Shisi141414/MuseRecorder/releases) 下载最新 APK（`MuseRecorder-v1.9.0.apk`），
 传到手机安装（允许未知来源）。系统要求 Android 8.0+。
+
+## 断线与重连
+
+- 头环与手机断开后，大约只会再等 5 分钟；等不到重连就会自己关机省电（社区经验值，非官方规格）。
+- App 在断线后的 5 分钟内会快速重试（先确认头环是否还在线），之后改为静候：头环一开机就自动连回，直到你主动断开。
+- 手机关闭蓝牙、App 在后台被系统结束，都不会丢掉重连：蓝牙恢复后自动继续；10 分钟内重新打开 App 会自动恢复连接。
+- 连着但 5 秒没有数据时先试着唤醒头环一次，12 秒内仍没有数据就按断线处理、自动重连。
+- 数据恢复后（重连成功，或唤醒后继续出数据），脑电的时间戳从恢复的时刻重新起算，CSV 里留下一段真实的空档；重连的情况会带 `BLE_Disconnected` / `BLE_Reconnected` 两个标记，方便对照。
+- 每次断线都会记进「连接日志」：是谁断的、保持了多久、中断了多久、断开前的信号与电量，以及头环断开后是否还在线。
+  日志保存在 `Download/MuseRecorder/connection-log.txt`，遇到问题可以把它发给开发者。
 
 ## CSV 格式（Mind Monitor 兼容）
 
