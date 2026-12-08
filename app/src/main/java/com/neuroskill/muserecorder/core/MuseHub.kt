@@ -135,10 +135,25 @@ object MuseHub {
     /** 事件旁路文件（随记录会话开合）；惰性初始化，避免对象加载时访问未就绪的 appContext */
     val eventFileStore: EventFileStore by lazy { EventFileStore(appContext) }
 
-    /** 当前事件跟踪（随时可选/结束，不依赖脑电记录） */
+    /** 事件表的打开、写入、关闭都排到这一个单线程调度器上，按先后顺序执行（先写完，再关） */
+    private val eventIO = Dispatchers.IO.limitedParallelism(1)
+
+    /** 正在记录的脑电文件名；记录出错停下后保留到事件收尾结束，让那一刻收尾的事件仍写进这次记录的事件表 */
+    @Volatile private var recordingFile: String? = null
+
+    /** 事件收尾时该写进哪张脑电记录的事件表（null = 独立的事件表） */
+    private val eventTarget: String?
+        get() = recordingFile ?: if (recorder.isRecording) recorder.state.value?.fileName else null
+
+    /** 当前事件跟踪：随时可选/开始/结束；脑电记录开始时已选的事件自动开始，结束时进行中的事件自动结束 */
     val tracker = EventTracker(
         clock = { System.currentTimeMillis() },
-        onClosed = { rec -> scope.launch(Dispatchers.IO) { writeEventRecord(rec) } },
+        onClosed = { rec ->
+            // 在收尾的这一刻就定下写进哪张表（之后再异步落盘），免得轮到落盘时记录已经关了
+            val target = eventTarget
+            scope.launch(eventIO) { writeEventRecord(rec, target) }
+        },
+        isRecording = { recorder.isRecording },
     )
 
     /**
@@ -146,11 +161,10 @@ object MuseHub {
      *  - 记录中 → <脑电记录名>_events.csv（与该次脑电同组）
      *  - 非记录中 → 独立 Events_<时间>_events.csv
      */
-    private fun writeEventRecord(rec: EventRecord) {
+    private fun writeEventRecord(rec: EventRecord, recordingName: String?) {
         try {
             if (!eventFileStore.isOpen) {
-                val recName = if (recorder.isRecording) recorder.state.value?.fileName else null
-                val name = recName ?: ("Events_" +
+                val name = recordingName ?: ("Events_" +
                     java.text.SimpleDateFormat("yyyy-MM-dd_HH.mm", Locale.US)
                         .format(java.util.Date(rec.startMs)) + ".csv")
                 if (!eventFileStore.open(name)) return
@@ -164,7 +178,7 @@ object MuseHub {
     /** 关闭当前事件表（无进行中事件时） */
     fun closeEventFileIfIdle() {
         if (tracker.active.value == null && eventFileStore.isOpen) {
-            scope.launch(Dispatchers.IO) { eventFileStore.close() }
+            scope.launch(eventIO) { eventFileStore.close() }
         }
     }
 
@@ -344,6 +358,9 @@ object MuseHub {
             ble.recording = false
             errors.value = msg
             pushLog(msg, LogKind.ERROR)
+            // 记录出错停下：进行中的事件一并结束（保持「已选」），不弹备注框
+            tracker.closeCurrent()
+            recordingFile = null
             closeEventFileIfIdle()
         }
         // 状态联动：断开/恢复时写入标记。
@@ -499,11 +516,14 @@ object MuseHub {
             }
             ble.recording = true
             recorder.setBattery(battery.value)
+            recordingFile = name
             startService()
             // 开始新脑电记录：关闭独立事件表，后续事件将落入本次记录的事件表
             if (eventFileStore.isOpen) {
-                scope.launch(Dispatchers.IO) { eventFileStore.close() }
+                scope.launch(eventIO) { eventFileStore.close() }
             }
+            // 已选的事件跟着脑电记录一起开始（还没选事件就不动）
+            tracker.start()
         }
         return true
     }
@@ -512,7 +532,12 @@ object MuseHub {
         stopRecordingInternal()
     }
 
+    /** 停止脑电记录（页面上点「停止」、通知栏「停止记录」、断开连接都走这里） */
     private suspend fun stopRecordingInternal() {
+        // 进行中的事件跟着脑电记录一起结束，并保持「已选」。
+        // 要赶在录制文件关掉之前收尾，这一条才会写进本次记录的事件表
+        tracker.closeCurrent()
+        recordingFile = null
         recorder.stop()
         ble.recording = false
         closeEventFileIfIdle()

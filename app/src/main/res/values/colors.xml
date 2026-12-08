@@ -13,4 +13,6 @@
     <color name="trace_tp10">#9B59D6</color>
     <color name="hintGray">#8A90A4</color>
     <color name="chipBg">#F1F2F9</color>
+    <!-- 「已加入电池优化白名单」状态标签的底色（浅绿） -->
+    <color name="badgeGoodBg">#E6F4EA</color>
 </resources>

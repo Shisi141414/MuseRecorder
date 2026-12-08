@@ -3,7 +3,7 @@
 English | **[中文](README.md)**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v1.9.0-blue)](https://github.com/Shisi141414/MuseRecorder/releases)
+[![Release](https://img.shields.io/badge/release-v1.10.0-blue)](https://github.com/Shisi141414/MuseRecorder/releases)
 
 > An independent community project, not affiliated with InterAxon Inc. "Muse" is a trademark of InterAxon Inc.
 > Author: Han Haoqi (韩浩琦)
@@ -30,15 +30,16 @@ foreground service + wake lock + automatic reconnection.
 | Battery / telemetry | Battery percent (color tiers 60–100 green / 20–59 amber / 0–19 red); voltage & temperature on legacy devices |
 | Recording | CSV: EEG (µV, 256 Hz), accelerometer/gyroscope (52 Hz), PPG/optics (64 Hz), battery, HSI columns |
 | Event markers | 4 quick keys on overview + 9 renameable keys + custom text; automatic connect/disconnect markers |
-| Stability | Foreground service, wake lock, data watchdog; after a drop the app checks whether the headband is still reachable, reconnects quickly for five minutes, then waits for it to come back |
-| File management | Recent 15 + full browser (search + today/7d/30d filters), share & delete |
+| Current event | Pick one from the event list as the current event: it starts timing when a recording starts and ends with it (with an optional note); it stays selected afterwards, so continuing is one tap |
+| Stability | Foreground service, wake lock, data watchdog; after a drop the app checks whether the headband is still reachable, reconnects quickly for five minutes, then waits for it to come back; optional battery optimization whitelist, shown clearly when on |
+| File management | Recent 15 + full browser (search + today/7d/30d filters), share & delete; "Storage location" opens the folder in the phone's file manager |
 | Connection log | Newest-first, 20 entries, color-coded (OK / state / fail / info); saved automatically to `Download/MuseRecorder/connection-log.txt` and kept across restarts |
 | Languages | 简体中文 / English, UI and logs switch together |
 
 ## Download
 
 Get the latest APK from [Releases](https://github.com/Shisi141414/MuseRecorder/releases)
-(`MuseRecorder-v1.9.0.apk`), transfer it to your phone and install (allow unknown sources).
+(`MuseRecorder-v1.10.0.apk`), transfer it to your phone and install (allow unknown sources).
 Requires Android 8.0+.
 
 ## Drops and reconnection
@@ -50,6 +51,15 @@ Requires Android 8.0+.
 - When the data comes back (after a reconnect, or after a nudge) the EEG timestamps restart from that moment, so the CSV keeps a real gap; a reconnect leaves a `BLE_Disconnected` / `BLE_Reconnected` pair of markers.
 - Every drop is written to the connection log: who closed the link, how long it had been up, how long the gap was, the last signal and battery level, and whether the headband was still reachable afterwards.
   The log lives in `Download/MuseRecorder/connection-log.txt` — send it to the developer if you run into trouble.
+- For steadier long recordings in the background, add the app to the battery optimization whitelist on the Settings page; the page shows clearly when it is on, and you can leave it from there too.
+
+## Current event
+
+- Pick an activity under "Current event" on the overview page (events can be renamed, added and removed). It starts timing automatically when a recording starts, and ends together with the recording — with an optional short note.
+- An event stays selected after it ends: next time just tap "Start", or start a recording.
+- Switching events while recording ends the previous one and starts the new one right away.
+- Each event's name, start/end time, duration and note goes to the event table of that recording (`MuseRecord_…_events.csv`, columns `Event,Start,End,Duration,Note`); the EEG data file itself is untouched.
+- "Stop recording" from the notification, or disconnecting by hand (which also stops the recording), ends the event directly without asking for a note.
 
 ## CSV format (Mind Monitor compatible)
 
@@ -61,6 +71,7 @@ TimeStamp,RAW_TP9,RAW_AF7,RAW_AF8,RAW_TP10,[RAW_AUX,][Accelerometer_X/Y/Z,][Gyro
 - `TimeStamp`: `yyyy-MM-dd HH:mm:ss.SSS` (local timezone, RLS dejittered)
 - `Elements`: manual markers, `RecordingStart/Stop`, `BLE_Disconnected/Reconnected`
 - Differences vs Mind Monitor: no firmware band-power columns; `HSI_*` are local estimates (1=good 2=fair 4=poor)
+- Where files live: `Download/MuseRecorder/` on the phone (on Android 9 and earlier: `Android/data/<app package>/files/MuseRecorder/`). The "Storage location" button on the Record page opens this folder; if the phone's file manager cannot, the app falls back to the Downloads folder or shows the full path to copy.
 
 ## Building from source
 

@@ -1,8 +1,10 @@
 package com.neuroskill.muserecorder.ui
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.LayoutInflater
 import android.view.View
@@ -63,7 +65,11 @@ class SettingsFragment : Fragment() {
         binding.etPreset.setOnFocusChangeListener { _, hasFocus -> if (!hasFocus) apply() }
         binding.etPrefix.setOnFocusChangeListener { _, hasFocus -> if (!hasFocus) apply() }
 
-        binding.btnBatteryOpt.setOnClickListener { requestIgnoreBatteryOptimizations() }
+        binding.btnBatteryOpt.setOnClickListener {
+            if (isIgnoringBatteryOptimizations()) confirmLeaveBatteryOptimizations()
+            else requestIgnoreBatteryOptimizations()
+        }
+        renderBatteryOpt()
         binding.btnLanguage.setOnClickListener { showLanguageDialog() }
         renderLanguageButton()
 
@@ -76,6 +82,69 @@ class SettingsFragment : Fragment() {
             "?"
         }
         binding.aboutText.text = getString(R.string.settings_about, version)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 从系统设置回来时再看一眼：刚退出白名单就提示一下，并把页面改回原样
+        val wasOn = batteryOptWasOn
+        val on = renderBatteryOpt()
+        if (wasOn && !on) {
+            Toast.makeText(requireContext(), R.string.settings_battery_opt_left, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // ---------------- 电池优化白名单 ----------------
+
+    /** 上次看到的白名单状态（用来判断是不是刚从系统设置里退出来） */
+    private var batteryOptWasOn = false
+
+    private fun isIgnoringBatteryOptimizations(): Boolean = try {
+        (requireContext().getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .isIgnoringBatteryOptimizations(requireContext().packageName)
+    } catch (_: Exception) {
+        false
+    }
+
+    /**
+     * 按白名单状态刷新这一块：
+     *  已加入 → 显示绿色的状态标签和说明，按钮变成「退出电池优化白名单」；
+     *  没加入 → 不显示状态（和原来一样），按钮仍是「加入电池优化白名单」。
+     * @return 当前是否在白名单里
+     */
+    private fun renderBatteryOpt(): Boolean {
+        val on = isIgnoringBatteryOptimizations()
+        batteryOptWasOn = on
+        binding.batteryOptStatus.visibility = if (on) View.VISIBLE else View.GONE
+        binding.btnBatteryOpt.setText(
+            if (on) R.string.settings_btn_battery_opt_exit else R.string.settings_btn_battery_opt,
+        )
+        return on
+    }
+
+    /** 退出白名单：系统没有给应用留直接退出的办法，只能带用户去系统设置里改 */
+    private fun confirmLeaveBatteryOptimizations() {
+        AlertDialog.Builder(requireContext())
+            .setTitle(R.string.settings_battery_opt_exit_title)
+            .setMessage(getString(R.string.settings_battery_opt_exit_msg, getString(R.string.app_name)))
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.settings_battery_opt_go) { _, _ ->
+                try {
+                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                } catch (_: Exception) {
+                    try {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:${requireContext().packageName}"),
+                            ),
+                        )
+                    } catch (_: Exception) {
+                        Toast.makeText(requireContext(), R.string.settings_cannot_open, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .show()
     }
 
     // ---------------- 显示量程 ----------------
@@ -160,7 +229,7 @@ class SettingsFragment : Fragment() {
             try {
                 startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             } catch (_: Exception) {
-                Toast.makeText(requireContext(), "无法打开系统设置", Toast.LENGTH_SHORT).show()
+                Toast.makeText(requireContext(), R.string.settings_cannot_open, Toast.LENGTH_SHORT).show()
             }
         }
     }

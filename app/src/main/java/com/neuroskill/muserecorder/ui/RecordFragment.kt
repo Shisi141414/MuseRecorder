@@ -1,5 +1,7 @@
 package com.neuroskill.muserecorder.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.os.Bundle
 import android.view.LayoutInflater
@@ -17,6 +19,7 @@ import com.neuroskill.muserecorder.ble.ConnStatus
 import com.neuroskill.muserecorder.core.EventFileStore
 import com.neuroskill.muserecorder.core.FileStore
 import com.neuroskill.muserecorder.core.MuseHub
+import com.neuroskill.muserecorder.core.StorageLocation
 import com.neuroskill.muserecorder.databinding.FragmentRecordBinding
 import com.neuroskill.muserecorder.databinding.ItemFileBinding
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +66,9 @@ class RecordFragment : Fragment() {
         binding.eventEntry.setOnClickListener {
             EventListDialog().show(childFragmentManager, "eventList")
         }
+        // 两个入口里的「存储位置」：打开手机文件管理器里的 Download/MuseRecorder
+        binding.btnFileLocation.setOnClickListener { openStorageLocation() }
+        binding.btnEventLocation.setOnClickListener { openStorageLocation() }
         binding.btnCustomMarker.setOnClickListener { showCustomMarkerDialog() }
         buildMarkerButtons()
 
@@ -129,9 +135,8 @@ class RecordFragment : Fragment() {
 
     private fun toggleRecording() {
         if (MuseHub.recorder.isRecording) {
-            viewLifecycleOwner.lifecycleScope.launch {
-                MuseHub.stopRecording()
-                MuseHub.maybeStopService()
+            // 有事件正在进行时先弹备注框，确认后事件随记录一起结束
+            stopRecordingFromUi {
                 refreshFiles()
                 render()
             }
@@ -166,6 +171,40 @@ class RecordFragment : Fragment() {
             binding.recStatsText.visibility = View.GONE
             binding.btnRecord.setText(R.string.record_start)
         }
+    }
+
+    /**
+     * 「存储位置」：打开手机文件管理器，停在 Download/MuseRecorder。
+     * 不同手机支持的打开方式不一样，按顺序试；都打不开就弹小窗显示完整路径，并提供「复制路径」
+     */
+    private fun openStorageLocation() {
+        for (intent in StorageLocation.openFolderIntents(requireContext())) {
+            try {
+                startActivity(intent)
+                return
+            } catch (_: Exception) {
+                // 这台手机不支持这种打开方式，试下一种
+            }
+        }
+        showStoragePathDialog()
+    }
+
+    private fun showStoragePathDialog() {
+        val ctx = requireContext()
+        val path = StorageLocation.folderPath(ctx).absolutePath
+        androidx.appcompat.app.AlertDialog.Builder(ctx)
+            .setTitle(R.string.storage_location_title)
+            .setMessage(getString(R.string.storage_location_msg, path))
+            .setPositiveButton(R.string.copy_path) { _, _ ->
+                try {
+                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("path", path))
+                    Toast.makeText(ctx, R.string.path_copied, Toast.LENGTH_SHORT).show()
+                } catch (_: Exception) {
+                }
+            }
+            .setNegativeButton(R.string.ok, null)
+            .show()
     }
 
     private fun formatBytes(b: Long): String = when {

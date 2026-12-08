@@ -1,0 +1,6 @@
+- "Current event" now follows the recording: when you tap Record, the selected event starts timing automatically, and when you stop the recording the event ends with it (while an event is still running you can add a short note first)
+- An event stays selected after it ends, so next time just tap "Start" or start recording — no need to pick it from the list again
+- Switching events while recording ends the previous one and starts the new one right away; tapping the event that is already running does not restart its timer
+- New "Storage location" button in both file cards on the Record page. It opens the folder that holds your recordings in the phone's file manager; if the phone can't open that folder, it falls back to the Downloads folder, or shows the full path with a one-tap copy
+- Settings: once the app is in the battery optimization whitelist this is shown clearly, and the button becomes "Leave the battery optimization whitelist" (Android doesn't let an app leave it itself, so the app takes you to system settings)
+- Fixed the connection log creating a new file on every save when a file with the same name (connection-log.txt) already exists in Download/MuseRecorder

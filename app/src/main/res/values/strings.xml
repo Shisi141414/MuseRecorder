@@ -133,6 +133,14 @@
     <string name="settings_section_stability">稳定性</string>
     <string name="settings_sw_auto_reconnect">断线自动重连</string>
     <string name="settings_btn_battery_opt">加入电池优化白名单</string>
+    <string name="settings_battery_opt_on">✓ 已加入电池优化白名单</string>
+    <string name="settings_battery_opt_on_note">系统不会为了省电限制本应用在后台运行，长时间记录时连接更稳</string>
+    <string name="settings_btn_battery_opt_exit">退出电池优化白名单</string>
+    <string name="settings_battery_opt_exit_title">退出电池优化白名单</string>
+    <string name="settings_battery_opt_exit_msg">系统不允许应用自己退出白名单，需要你在系统设置里改回来：\n\n在接下来的页面里找到「%1$s」，把电池用量改回「优化」。\n\n退出后，长时间记录时系统可能为了省电限制本应用，连接更容易断开。</string>
+    <string name="settings_battery_opt_go">去设置</string>
+    <string name="settings_battery_opt_left">已退出电池优化白名单</string>
+    <string name="settings_cannot_open">无法打开系统设置</string>
     <string name="settings_section_file">文件</string>
     <string name="settings_prefix_hint">文件名前缀</string>
     <string name="settings_section_chart">图表</string>
@@ -268,4 +276,11 @@
     <string name="events_share_current">分享本次事件表</string>
     <string name="events_delete_current">删除本次事件表</string>
     <string name="events_delete_confirm">删除事件表 %1$s？</string>
+
+    <!-- 存储位置（v1.10.0） -->
+    <string name="storage_location">存储位置</string>
+    <string name="storage_location_title">存储位置</string>
+    <string name="storage_location_msg">这台手机上的文件管理器不支持直接打开文件夹。\n\n脑电数据、事件表和连接日志都保存在：\n%1$s</string>
+    <string name="copy_path">复制路径</string>
+    <string name="path_copied">路径已复制</string>
 </resources>

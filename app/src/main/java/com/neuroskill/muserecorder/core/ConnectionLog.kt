@@ -27,6 +27,9 @@ object ConnectionLog {
     private const val TAG = "ConnectionLog"
     private const val DIR_NAME = "MuseRecorder"
     const val FILE_NAME = "connection-log.txt"
+
+    /** 系统给重名文件改名后的前缀：connection-log (1).txt */
+    private const val NUMBERED_PREFIX = "connection-log ("
     const val MAX_LINES = 400
 
     private val buf = ArrayDeque<MuseHub.LogLine>()
@@ -130,15 +133,19 @@ object ConnectionLog {
         }
     }
 
-    private fun selection(): Pair<String, Array<String>> =
-        "${MediaStore.Downloads.RELATIVE_PATH} LIKE ? AND ${MediaStore.Downloads.DISPLAY_NAME} = ?" to
-            arrayOf("%/$DIR_NAME/%", FILE_NAME)
-
+    /**
+     * 在 Download/MuseRecorder 里找连接日志。
+     * 文件夹里已经有同名文件、但不是本应用写的（比如用户从别处拷进来的）时，系统会把新文件改名成
+     * 「connection-log (1).txt」；带序号的也要认出来，否则之后每次落盘都会新建一个文件
+     */
     private fun findDownloads(context: Context): Uri? {
         val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-        val (where, args) = selection()
+        val where = "${MediaStore.Downloads.RELATIVE_PATH} LIKE ? AND (" +
+            "${MediaStore.Downloads.DISPLAY_NAME} = ? OR ${MediaStore.Downloads.DISPLAY_NAME} LIKE ?)"
+        val args = arrayOf("%/$DIR_NAME/%", FILE_NAME, NUMBERED_PREFIX + "%")
         return context.contentResolver.query(
-            collection, arrayOf(MediaStore.Downloads._ID), where, args, null,
+            collection, arrayOf(MediaStore.Downloads._ID), where, args,
+            "${MediaStore.Downloads._ID} ASC",      // 最早建的那个
         )?.use { c -> if (c.moveToFirst()) Uri.withAppendedPath(collection, c.getLong(0).toString()) else null }
     }
 

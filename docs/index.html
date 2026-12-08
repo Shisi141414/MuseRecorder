@@ -69,7 +69,7 @@
     <p class="tag" data-en>BLE EEG recorder for the Muse S (Gen 2): live EEG, electrode quality, battery monitoring and CSV recording — built for long, stable sessions.</p>
     <div class="badges">
       <span class="badge">Android 8.0+</span>
-      <span class="badge">v1.5.0</span>
+      <span class="badge">v1.10.0</span>
       <span class="badge">MIT</span>
       <span class="badge" data-zh>简体中文 / English</span>
       <span class="badge" data-en>Simplified Chinese / English</span>
@@ -127,12 +127,12 @@
       <div class="card"><b data-zh>Mind Monitor 兼容 CSV</b><b data-en>Mind Monitor compatible CSV</b>
         <p data-zh>EEG 256 Hz、加速度/陀螺 52 Hz、PPG/光学 64 Hz、电量与 HSI 列，MATLAB 脚本可直接读取。</p>
         <p data-en>EEG 256 Hz, accel/gyro 52 Hz, PPG/optics 64 Hz, battery and HSI columns — reads directly with MATLAB scripts.</p></div>
-      <div class="card"><b data-zh>事件标注</b><b data-en>Event markers</b>
-        <p data-zh>总览 4 键 + 记录页 9 键（长按改名）+ 自定义文本；断线/恢复自动写入标记。</p>
-        <p data-en>4 quick keys + 9 renameable keys + custom text; automatic disconnect/reconnect markers.</p></div>
+      <div class="card"><b data-zh>事件标注 · 当前事件</b><b data-en>Event markers · current event</b>
+        <p data-zh>总览 4 键 + 记录页 9 键（长按改名）+ 自定义文本；断线/恢复自动写入标记。选好「当前事件」，开始记录时自动计时、停止记录时一起结束，可写备注。</p>
+        <p data-en>4 quick keys + 9 renameable keys + custom text; automatic disconnect/reconnect markers. Pick a "current event" and it starts and ends with the recording, with an optional note.</p></div>
       <div class="card"><b data-zh>长时间稳定采集</b><b data-en>Long-session stability</b>
-        <p data-zh>前台服务 + 唤醒锁（锁屏不断流）、数据看门狗；断线后先确认头环是否还在线，5 分钟内快速重连，之后静候头环重新出现。</p>
-        <p data-en>Foreground service + wake lock, data watchdog; after a drop the app checks whether the headband is still reachable, reconnects quickly for five minutes, then waits for it to come back.</p></div>
+        <p data-zh>前台服务 + 唤醒锁（锁屏不断流）、数据看门狗；断线后先确认头环是否还在线，5 分钟内快速重连，之后静候头环重新出现；设置页可加入电池优化白名单。</p>
+        <p data-en>Foreground service + wake lock, data watchdog; after a drop the app checks whether the headband is still reachable, reconnects quickly for five minutes, then waits for it to come back; battery optimization whitelist available from Settings.</p></div>
       <div class="card"><b data-zh>双协议 · 双语 · 深色模式</b><b data-en>Dual protocol · bilingual · dark mode</b>
         <p data-zh>自动识别 Muse S Gen 2（Athena）与旧款 Muse；界面/日志随语言切换；深色模式全面适配。</p>
         <p data-en>Auto-detects Muse S Gen 2 (Athena) and legacy Muses; UI/logs switch with language; full dark mode.</p></div>
@@ -150,8 +150,10 @@
       <li data-en>Power on the headband, scan and select it (MuseS-XXXX) on the Connect page.</li>
       <li data-zh>总览页确认四个电极质量为绿色后，点「记录」开始；点 1–4 插入事件标注。</li>
       <li data-en>Check all four electrodes are green on the overview, tap "Rec" to start; tap 1–4 to insert markers.</li>
-      <li data-zh>文件保存在 Download/MuseRecorder/，应用内可分享到电脑。</li>
-      <li data-en>Files are saved to Download/MuseRecorder/ and can be shared from the app.</li>
+      <li data-zh>需要按活动分段时，先在「当前事件」里选好：它随记录自动开始和结束，每段的时间和备注记在单独的事件表里。</li>
+      <li data-en>To split a session by activity, pick it under "Current event" first: it starts and ends with the recording, and each segment's time and note go to a separate event table.</li>
+      <li data-zh>文件保存在 Download/MuseRecorder/，记录页点「存储位置」可直接打开，也能在应用内分享到电脑。</li>
+      <li data-en>Files are saved to Download/MuseRecorder/; open the folder with "Storage location" on the Record page, or share them from the app.</li>
     </ol>
     <h2 style="margin-top:34px"><span data-zh>CSV 格式</span><span data-en>CSV format</span></h2>
 <pre>TimeStamp,RAW_TP9,RAW_AF7,RAW_AF8,RAW_TP10,[RAW_AUX,][Accelerometer_X/Y/Z,][Gyro_X/Y/Z,]

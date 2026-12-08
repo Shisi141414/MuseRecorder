@@ -126,6 +126,23 @@
                     android:layout_height="wrap_content"
                     android:textAppearance="?attr/textAppearanceBodySmall"
                     android:textColor="@color/hintGray" />
+
+                <!-- 存储位置：打开手机文件管理器里的 Download/MuseRecorder -->
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnFileLocation"
+                    style="?attr/materialButtonOutlinedStyle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginTop="8dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="16dp"
+                    android:text="@string/storage_location"
+                    android:textColor="@color/primary"
+                    android:textSize="12sp"
+                    app:strokeColor="@color/primary"
+                    app:strokeWidth="1.6dp" />
             </LinearLayout>
 
             <LinearLayout
@@ -158,6 +175,23 @@
                     android:layout_height="wrap_content"
                     android:textAppearance="?attr/textAppearanceBodySmall"
                     android:textColor="@color/hintGray" />
+
+                <!-- 存储位置：和数据文件在同一个文件夹（Download/MuseRecorder） -->
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnEventLocation"
+                    style="?attr/materialButtonOutlinedStyle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginTop="8dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="16dp"
+                    android:text="@string/storage_location"
+                    android:textColor="@color/primary"
+                    android:textSize="12sp"
+                    app:strokeColor="@color/primary"
+                    app:strokeWidth="1.6dp" />
             </LinearLayout>
         </LinearLayout>
 

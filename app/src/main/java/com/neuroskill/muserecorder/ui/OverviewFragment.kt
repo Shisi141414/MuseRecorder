@@ -74,10 +74,14 @@ class OverviewFragment : Fragment() {
             }
         }
         viewLifecycleOwner.lifecycleScope.launch { MuseHub.tracker.active.collect { renderEventCard() } }
+        viewLifecycleOwner.lifecycleScope.launch { MuseHub.tracker.selectedName.collect { renderEventCard() } }
         viewLifecycleOwner.lifecycleScope.launch { MuseHub.tracker.activeNote.collect { renderEventCard() } }
         binding.eventCard.setOnClickListener { showEventPopup() }
         binding.btnEventStart.setOnClickListener { MuseHub.tracker.start() }
-        binding.btnEventEnd.setOnClickListener { showEndNoteDialog() }
+        binding.btnEventEnd.setOnClickListener {
+            // 手动结束事件：弹备注框，结束后保持「已选」；脑电继续记录
+            MuseHub.tracker.active.value?.let { showEventEndNoteDialog(it) }
+        }
         binding.eventNoteRow.setOnClickListener { showNoteDialog() }
 
         binding.btnConnect.setOnClickListener { onConnectClicked() }
@@ -136,6 +140,8 @@ class OverviewFragment : Fragment() {
         val ctx = requireContext()
         val presets = MuseHub.eventPresets()
         val active = MuseHub.tracker.active.value
+        // 当前事件（进行中的，或已选还没开始的）
+        val current = MuseHub.tracker.currentName
 
         val container = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
@@ -164,8 +170,10 @@ class OverviewFragment : Fragment() {
             row.findViewById<TextView>(R.id.optName).text = name
             row.findViewById<TextView>(R.id.optName).setTextColor(0xFF2C3350.toInt())
             val isActive = active?.first == name
+            // 当前事件（进行中的，或已选还没开始的）画实心圆点；正在进行的那个继续在右侧显示时长
+            val isCurrent = current == name
             row.findViewById<View>(R.id.optDot).setBackgroundResource(
-                if (isActive) R.drawable.radio_dot else R.drawable.radio_ring,
+                if (isCurrent) R.drawable.radio_dot else R.drawable.radio_ring,
             )
             if (isActive) {
                 val elapsed = (System.currentTimeMillis() - active.second) / 1000
@@ -175,8 +183,11 @@ class OverviewFragment : Fragment() {
                 }
             }
             row.setOnClickListener {
-                MuseHub.selectEvent(name)
-                renderEventCard()
+                // 点的就是当前事件：只是收起列表，不重新计时
+                if (current != name) {
+                    MuseHub.selectEvent(name)
+                    renderEventCard()
+                }
                 eventPopup?.dismiss()
             }
             container.addView(row)
@@ -280,24 +291,6 @@ class OverviewFragment : Fragment() {
                 }
             }
             .setNegativeButton(R.string.cancel, null)
-            .show()
-    }
-
-    /** 点击「结束」：先弹备注输入（仅「确定」，可留空），确认后收尾 */
-    private fun showEndNoteDialog() {
-        val active = MuseHub.tracker.active.value ?: return
-        val input = EditText(requireContext()).apply {
-            text.insert(0, MuseHub.tracker.activeNote.value)
-            hint = getString(R.string.event_note)
-        }
-        androidx.appcompat.app.AlertDialog.Builder(requireContext())
-            .setTitle(active.first)
-            .setView(input)
-            .setCancelable(false)
-            .setPositiveButton(R.string.ok) { _, _ ->
-                MuseHub.tracker.setNote(input.text.toString().trim())
-                MuseHub.tracker.closeCurrent()
-            }
             .show()
     }
 
@@ -457,11 +450,8 @@ class OverviewFragment : Fragment() {
 
     private fun onRecordClicked() {
         if (MuseHub.recorder.isRecording) {
-            viewLifecycleOwner.lifecycleScope.launch {
-                MuseHub.stopRecording()
-                MuseHub.maybeStopService()
-                renderRecordButton()
-            }
+            // 有事件正在进行时先弹备注框，确认后事件随记录一起结束
+            stopRecordingFromUi { renderRecordButton() }
         } else {
             val st = MuseHub.conn.value.status
             if (st != ConnStatus.STREAMING && st != ConnStatus.CONNECTED) {

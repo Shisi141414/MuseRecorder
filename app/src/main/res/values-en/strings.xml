@@ -133,6 +133,14 @@
     <string name="settings_section_stability">Stability</string>
     <string name="settings_sw_auto_reconnect">Auto-reconnect on drop</string>
     <string name="settings_btn_battery_opt">Add to battery optimization whitelist</string>
+    <string name="settings_battery_opt_on">✓ In the battery optimization whitelist</string>
+    <string name="settings_battery_opt_on_note">The system won\'t limit this app in the background to save power, so long recordings keep a steadier connection</string>
+    <string name="settings_btn_battery_opt_exit">Leave the battery optimization whitelist</string>
+    <string name="settings_battery_opt_exit_title">Leave the battery optimization whitelist</string>
+    <string name="settings_battery_opt_exit_msg">Android doesn\'t let an app leave the whitelist itself, so you need to change it in system settings:\n\nOn the next screen, find “%1$s” and set its battery usage back to “Optimized”.\n\nAfter that the system may limit this app to save power during long recordings, and the connection can drop more easily.</string>
+    <string name="settings_battery_opt_go">Open settings</string>
+    <string name="settings_battery_opt_left">Left the battery optimization whitelist</string>
+    <string name="settings_cannot_open">Can\'t open system settings</string>
     <string name="settings_section_file">File</string>
     <string name="settings_prefix_hint">File name prefix</string>
     <string name="settings_section_chart">Chart</string>
@@ -268,4 +276,11 @@
     <string name="events_share_current">Share this session\'s events</string>
     <string name="events_delete_current">Delete this session\'s events</string>
     <string name="events_delete_confirm">Delete %1$s?</string>
+
+    <!-- Storage location (v1.10.0) -->
+    <string name="storage_location">Storage location</string>
+    <string name="storage_location_title">Storage location</string>
+    <string name="storage_location_msg">The file manager on this phone can\'t open a folder directly.\n\nEEG recordings, event tables and the connection log are saved in:\n%1$s</string>
+    <string name="copy_path">Copy path</string>
+    <string name="path_copied">Path copied</string>
 </resources>

@@ -27,15 +27,18 @@ data class EventRecord(
 )
 
 /**
- * 当前事件跟踪：下拉选择仅「已选」（不计时），点「开始」才开启区间；
- * 同一按钮进行中变「结束」。随时可选/开始/结束，不依赖脑电记录。
+ * 当前事件跟踪：下拉选择=「已选」（不计时），点「开始」才开启区间；
+ * 事件结束后保持「已选」，可以直接再点「开始」或更换事件，不用回列表重选。
+ * 脑电记录进行时，选中的事件立即开始计时（见 [isRecording]）。
  * 纯状态机（时间可注入，可单元测试）；落盘由 [EventFileStore] 负责。
  */
 class EventTracker(
     private val clock: () -> Long,
     private val onClosed: (EventRecord) -> Unit,
+    /** 此刻是否正在记录脑电：记录中选中的事件立即开始 */
+    private val isRecording: () -> Boolean = { false },
 ) {
-    /** 已选未开始的事件名 */
+    /** 当前事件名（已选；进行中也一直保留，结束后回到「已选」） */
     val selectedName = MutableStateFlow<String?>(null)
 
     /** 进行中的事件：name to startMs */
@@ -45,31 +48,43 @@ class EventTracker(
     /** 当前事件组（当前打开的事件表文件）内已完成的事件 */
     val sessionEvents = MutableStateFlow<List<EventRecord>>(emptyList())
 
-    /** 下拉选择：仅设为已选（若有进行中事件则自动结束，回到已选态） */
+    /** 下拉列表里的「当前事件」：进行中的那个，否则是已选的那个 */
+    val currentName: String?
+        get() = active.value?.first ?: selectedName.value
+
+    /**
+     * 下拉选择：设为当前事件。
+     * 脑电记录中 → 立即开始计时；否则只是「已选」。
+     * 点的就是当前正在进行的事件 → 什么都不做（不重新计时）。
+     */
+    @Synchronized
     fun select(name: String) {
+        if (active.value?.first == name) return
         closeCurrent()
         selectedName.value = name
+        if (isRecording()) start()
     }
 
-    /** 开始已选事件（「开始」按钮） */
+    /** 开始当前事件（「开始」按钮）；同名事件已在进行中则不动 */
+    @Synchronized
     fun start() {
         val name = selectedName.value ?: return
+        if (active.value?.first == name) return
         closeCurrent()
         active.value = name to clock()
         activeNote.value = ""
     }
 
-    /** 结束当前事件：收尾落盘并回到未选择态 */
+    /** 结束当前事件：收尾落盘。事件保持「已选」，可以直接再点「开始」 */
+    @Synchronized
     fun closeCurrent() {
-        val cur = active.value
-        if (cur != null) {
-            val rec = EventRecord(cur.first, cur.second, clock(), activeNote.value)
-            sessionEvents.value = sessionEvents.value + rec
-            active.value = null
-            activeNote.value = ""
-            onClosed(rec)
-        }
-        selectedName.value = null
+        val cur = active.value ?: return
+        val rec = EventRecord(cur.first, cur.second, clock(), activeNote.value)
+        sessionEvents.value = sessionEvents.value + rec
+        active.value = null
+        activeNote.value = ""
+        selectedName.value = cur.first
+        onClosed(rec)
     }
 
     /** 修改当前事件备注（仅进行中有效） */
