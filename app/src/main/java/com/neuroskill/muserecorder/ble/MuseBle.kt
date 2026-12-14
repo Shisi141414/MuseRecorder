@@ -35,6 +35,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -66,6 +67,7 @@ data class DeviceInfo(
 /** 设备能力（连接后探测） */
 data class Capabilities(
     val eeg: Boolean = false,
+    val aux: Boolean = false,
     val accel: Boolean = false,
     val gyro: Boolean = false,
     val ppg: Boolean = false,     // legacy 3 通道 PPG
@@ -112,6 +114,15 @@ class MuseBle(private val context: Context, private val listener: Listener) {
         private const val TAG = "MuseBle"
         private const val WATCHDOG_STALL_MS = 5000L
         private const val WATCHDOG_DROP_MS = 12000L
+
+        /** 开流后多久仍未收到稳定数据，就改试下一种启动方式 */
+        private const val STARTUP_FALLBACK_WAIT_MS = 4000L
+        /** 改试下一种方式前，距最后一个包的最小静默时间（避免数据刚冒头就被打断） */
+        private const val STARTUP_IDLE_MIN_MS = 2500L
+        /** 全部启动方式都试完后，仍收不到数据多久就断开重连 */
+        private const val STARTUP_GIVEUP_MS = 8000L
+        /** 连续收到这么多数据包后，认定当前启动方式已稳定出数（Athena 仅脑电约 0.5 秒） */
+        private const val STABLE_DATA_PACKETS = 32
 
         /** 看门狗主动断开后等系统回报的上限；超过就按「已断开」处理（蓝牙服务异常时可能永远不回报） */
         private const val DROP_CONFIRM_MS = 3000L
@@ -196,6 +207,9 @@ class MuseBle(private val context: Context, private val listener: Listener) {
     /** 本次连接里最近读到的头环电量，断线时写进日志帮助判断原因 */
     @Volatile private var lastBattery = -1
 
+    /** 记住每台头环上一次试出有效的备选启动方式（按名称或地址索引），重连时直接优先用它 */
+    private val preferredStrategy = ConcurrentHashMap<String, String>()
+
     /** 重连循环自己决定不再继续时（例如连上的不是 Muse），留在状态里的最后一句提示 */
     @Volatile private var giveUpMessage: String? = null
 
@@ -237,8 +251,8 @@ class MuseBle(private val context: Context, private val listener: Listener) {
         /** 链路断开（任何原因）或本次尝试被中止 */
         val lost = CompletableDeferred<Unit>()
 
-        /** 读设备信息的结果（服务发现） */
-        val services = CompletableDeferred<Int>()
+        /** 读设备信息的结果（服务发现）；首次读到空清单清缓存重读时会替换为新实例 */
+        @Volatile var services = CompletableDeferred<Int>()
         @Volatile var mtu: CompletableDeferred<Int>? = null
         @Volatile var descriptor: CompletableDeferred<Int>? = null
 
@@ -257,6 +271,35 @@ class MuseBle(private val context: Context, private val listener: Listener) {
         /** 数据流期间最后一个数据包的时刻（断开时记下，用来算真正中断了多久；0 = 没进过数据流） */
         var dataUntilMs = 0L
         @Volatile var lastRssi = Int.MIN_VALUE
+
+        // 启动方式与收包诊断（只在本次连接内统计，用于定位新头环不出数据的原因）
+        var strategies: List<StartStrategy> = emptyList()
+        @Volatile var strategyIndex = 0
+        @Volatile var strategyStartedAtMs = 0L
+        val streamEstablished = AtomicBoolean(false)
+        val strategyPackets = AtomicInteger(0)
+        val preDataPackets = AtomicInteger(0)
+        val postDataPackets = AtomicInteger(0)
+        val eegPackets = AtomicInteger(0)
+        val imuPackets = AtomicInteger(0)
+        val opticsPackets = AtomicInteger(0)
+        val batteryPackets = AtomicInteger(0)
+        val badFrameCount = AtomicInteger(0)
+        val unknownTagCount = AtomicInteger(0)
+        val lastUnknownTag = AtomicInteger(-1)
+        val controlReplies = AtomicInteger(0)
+        @Volatile var lastSentCmd: String? = null
+        @Volatile var firstBadFrameHex: String? = null
+        @Volatile var nonJsonControl: String? = null
+        @Volatile var negotiatedMtu = -1
+        @Volatile var dataSubscribedCount = 0
+        @Volatile var museCharsSummary = ""
+        @Volatile var propsSummary = ""
+        @Volatile var legacyAuxSubscribed = false
+        val telemetryBatteryZero = AtomicBoolean(false)
+        val rejectedCmds = java.util.Collections.synchronizedList(ArrayList<String>())
+        @Volatile var verJsonSample: String? = null
+        @Volatile var statusJsonSample: String? = null
 
         init {
             lost.invokeOnCompletion { connected.complete(Unit) }
@@ -498,6 +541,27 @@ class MuseBle(private val context: Context, private val listener: Listener) {
     private fun deviceLabel(device: BluetoothDevice): String =
         targetName?.takeIf { it.isNotBlank() } ?: device.address
 
+    private fun strategyKey(device: BluetoothDevice): String =
+        targetName?.takeIf { it.isNotBlank() } ?: device.address.uppercase(Locale.US)
+
+    private fun shortUuid(uuid: UUID): String {
+        val s = uuid.toString().lowercase(Locale.US)
+        return if (s.startsWith("273e") && s.endsWith("-4c4d-454d-96be-f03bac821358")) s.substring(4, 8)
+        else s.substring(0, 8)
+    }
+
+    private fun strategyLabel(s: StartStrategy): String = when (s.id) {
+        StreamStartPlan.ID_STANDARD -> str(R.string.strat_standard)
+        StreamStartPlan.ID_PRIME_PRESET -> str(R.string.strat_prime_preset)
+        StreamStartPlan.ID_PRIME_ALT -> str(R.string.strat_prime_alt_fmt, s.preset)
+        StreamStartPlan.ID_BASIC_P21 -> str(R.string.strat_basic_p21)
+        StreamStartPlan.ID_LEGACY_V2_P50 -> str(R.string.strat_legacy_v2_fmt, s.preset)
+        StreamStartPlan.ID_LEGACY_P61 -> str(R.string.strat_legacy_p61_fmt, s.preset)
+        StreamStartPlan.ID_LEGACY_P21_DIRECT -> str(R.string.strat_legacy_p21_direct)
+        StreamStartPlan.ID_LEGACY_DC001 -> str(R.string.strat_legacy_dc001)
+        else -> s.id
+    }
+
     // ====================== 连接：重连主循环 ======================
 
     /**
@@ -699,6 +763,7 @@ class MuseBle(private val context: Context, private val listener: Listener) {
         at.gatt = g
         lastDataMs = System.currentTimeMillis()
         lastBattery = -1
+        deviceInfo = DeviceInfo()
         controlAssembler.reset()
         caps = Capabilities()
         // 序号与「重连中（第 N 次）」「重连成功（第 N 次重连）」用同一个数，免得同一次尝试前后对不上
@@ -737,21 +802,42 @@ class MuseBle(private val context: Context, private val listener: Listener) {
             }
             listener.onLog(str(R.string.log_services_done), LogKind.OK)
 
-            // ③ Athena 数据帧较长，协商更大的传输单位（尽力而为）
-            requestMtuSafe(at)
-            ensureLive(at)
-
-            // ④ 判断协议
-            val charMap = HashMap<UUID, BluetoothGattCharacteristic>()
-            try {
-                for (s in g.services) for (c in s.characteristics) charMap[c.uuid] = c
-            } catch (_: Exception) {
+            // ③ 判断协议（先看特征表，再按协议决定是否协商 MTU；
+            //    若安卓返回了过期的空缓存，先清一次 GATT 缓存并重读一次，不要直接误判「不是 Muse」）
+            fun collectChars(): HashMap<UUID, BluetoothGattCharacteristic> {
+                val map = HashMap<UUID, BluetoothGattCharacteristic>()
+                try {
+                    for (s in g.services) for (c in s.characteristics) map[c.uuid] = c
+                } catch (_: Exception) {
+                }
+                return map
             }
+            var charMap = collectChars()
+            if (!charMap.containsKey(MuseUuids.ATHENA_DATA1) && !charMap.containsKey(MuseUuids.EEG_TP9)) {
+                listener.onLog(str(R.string.log_services_retry), LogKind.WARN)
+                refreshGattCache(g)
+                delay(300)
+                ensureLive(at)
+                val fresh = CompletableDeferred<Int>()
+                at.services = fresh
+                val ok = try { g.discoverServices() } catch (_: Exception) { false }
+                if (ok) {
+                    val st2 = withTimeoutOrNull(SERVICES_WAIT_MS) { fresh.await() }
+                    ensureLive(at)
+                    if (st2 == BluetoothGatt.GATT_SUCCESS) charMap = collectChars()
+                }
+            }
+            at.museCharsSummary = charMap.keys
+                .map { it.toString().lowercase(Locale.US) }
+                .filter { it.startsWith("273e") && it.endsWith("-4c4d-454d-96be-f03bac821358") }
+                .map { it.substring(4, 8) }
+                .sorted()
+                .joinToString(",")
+                .ifEmpty { "-" }
             val proto = when {
                 charMap.containsKey(MuseUuids.ATHENA_DATA1) -> Protocol.ATHENA
                 charMap.containsKey(MuseUuids.EEG_TP9) -> Protocol.LEGACY
-                // 首次连接读到空清单 = 不是 Muse；重连时读到空清单多半是一时的问题，
-                // 旧版会就此彻底断开，现在按失败重试
+                // 清缓存重读后仍没有 Muse 数据特征：首次连接才放弃，重连时按失败继续试
                 retry == 0 -> {
                     setWant(false)
                     giveUpMessage = str(R.string.err_not_muse)
@@ -761,67 +847,97 @@ class MuseBle(private val context: Context, private val listener: Listener) {
             }
             at.protocol = proto
             at.control = charMap[MuseUuids.CONTROL] ?: throw IllegalStateException(str(R.string.err_no_control))
+            at.propsSummary = listOfNotNull(
+                charMap[MuseUuids.CONTROL],
+                charMap[MuseUuids.ATHENA_DATA1] ?: charMap[MuseUuids.EEG_TP9],
+                charMap[MuseUuids.TELEMETRY],
+            ).joinToString(",") { "${shortUuid(it.uuid)}:0x${Integer.toHexString(it.properties)}" }
+
+            // ④ 仅 Athena 需要协商大 MTU（数据帧 >20 字节）；Legacy 全程 20 字节包，保持默认 MTU 23，
+            //    与 Mind Monitor / BlueMuse / muse-lsl 一致，避免旧协议固件在非默认 MTU 下不发数据
+            if (proto == Protocol.ATHENA) {
+                at.negotiatedMtu = requestMtuSafe(at)
+                ensureLive(at)
+            }
             setStateIf(gen, ConnState(ConnStatus.CONNECTED, targetName, device.address, protocol = proto, searching = true))
 
-            // ⑤ 订阅数据
-            var subscribed = 0
+            // ⑤ 订阅数据（先订控制通道，再订数据通道；控制与数据分开计数）
+            var dataSubscribed = 0
+            val isLegacyMuseS = proto == Protocol.LEGACY && (
+                charMap.containsKey(MuseUuids.THERMISTOR) ||
+                    targetName?.startsWith("MuseS", ignoreCase = true) == true
+                )
             when (proto) {
                 Protocol.ATHENA -> {
                     caps = Capabilities(eeg = true, optics = true, accel = true, gyro = true)
-                    if (subscribe(at, charMap[MuseUuids.CONTROL]!!)) subscribed++
-                    if (subscribe(at, charMap[MuseUuids.ATHENA_DATA1]!!)) subscribed++
-                    charMap[MuseUuids.ATHENA_DATA2]?.let { if (subscribe(at, it)) subscribed++ }
+                    subscribe(at, charMap[MuseUuids.CONTROL]!!)
+                    if (subscribe(at, charMap[MuseUuids.ATHENA_DATA1]!!)) dataSubscribed++
+                    charMap[MuseUuids.ATHENA_DATA2]?.let { if (subscribe(at, it)) dataSubscribed++ }
                 }
                 Protocol.LEGACY -> {
-                    val eegChars = MuseUuids.LEGACY_EEG_CHANNELS.mapNotNull { charMap[it] }
-                    if (eegChars.size < 5) throw IllegalStateException(str(R.string.err_eeg_chars_fmt, eegChars.size))
+                    val primaryEeg = MuseUuids.LEGACY_EEG_PRIMARY.mapNotNull { charMap[it] }
+                    if (primaryEeg.size < 4) throw IllegalStateException(str(R.string.err_eeg_chars_fmt, primaryEeg.size))
                     caps = Capabilities(
                         eeg = true,
+                        aux = !isLegacyMuseS && charMap.containsKey(MuseUuids.EEG_RIGHT_AUX),
                         accel = charMap.containsKey(MuseUuids.ACCELEROMETER),
                         gyro = charMap.containsKey(MuseUuids.GYRO),
                         ppg = charMap.containsKey(MuseUuids.PPG1),
                         telemetry = charMap.containsKey(MuseUuids.TELEMETRY),
                     )
-                    charMap[MuseUuids.TELEMETRY]?.let { if (subscribe(at, it)) subscribed++ }
-                    if (caps.accel && wantAccel) charMap[MuseUuids.ACCELEROMETER]?.let { if (subscribe(at, it)) subscribed++ }
-                    if (caps.gyro && wantGyro) charMap[MuseUuids.GYRO]?.let { if (subscribe(at, it)) subscribed++ }
-                    if (caps.ppg && wantPpg) {
-                        if (subscribe(at, charMap[MuseUuids.PPG1]!!)) subscribed++
-                        if (subscribe(at, charMap[MuseUuids.PPG2]!!)) subscribed++
-                        if (subscribe(at, charMap[MuseUuids.PPG3]!!)) subscribed++
+                    subscribe(at, charMap[MuseUuids.CONTROL]!!)
+                    for (c in primaryEeg) if (subscribe(at, c)) dataSubscribed++
+                    // Muse S 无 USB AUX 电极，BlueMuse / muse-js 均不订阅 0007；Muse 2016/Muse 2 保留订阅
+                    if (!isLegacyMuseS) {
+                        charMap[MuseUuids.EEG_RIGHT_AUX]?.let {
+                            if (subscribe(at, it)) {
+                                dataSubscribed++
+                                at.legacyAuxSubscribed = true
+                            }
+                        }
                     }
-                    for (c in eegChars) if (subscribe(at, c)) subscribed++
-                    if (subscribe(at, charMap[MuseUuids.CONTROL]!!)) subscribed++
+                    charMap[MuseUuids.TELEMETRY]?.let { if (subscribe(at, it)) dataSubscribed++ }
+                    if (caps.accel && wantAccel) charMap[MuseUuids.ACCELEROMETER]?.let { if (subscribe(at, it)) dataSubscribed++ }
+                    if (caps.gyro && wantGyro) charMap[MuseUuids.GYRO]?.let { if (subscribe(at, it)) dataSubscribed++ }
+                    if (caps.ppg && wantPpg) {
+                        charMap[MuseUuids.PPG1]?.let { if (subscribe(at, it)) dataSubscribed++ }
+                        charMap[MuseUuids.PPG2]?.let { if (subscribe(at, it)) dataSubscribed++ }
+                        charMap[MuseUuids.PPG3]?.let { if (subscribe(at, it)) dataSubscribed++ }
+                    }
                 }
             }
-            if (subscribed == 0) throw IllegalStateException(str(R.string.err_no_subscribe))
+            at.dataSubscribedCount = dataSubscribed
+            if (dataSubscribed == 0) throw IllegalStateException(str(R.string.err_no_subscribe))
             listener.onCapabilities(caps)
             ensureLive(at)
 
-            // ⑥ 初始化与开流
+            // ⑥ 初始化与开流：先走握手拿到固件版本，再按固件与记忆排序启动方式；首方式不出数由看门狗自动切换
             resetStreamState()
-            when (proto) {
-                Protocol.ATHENA -> {
-                    if (lightOff) { sendCommand(at, "L0"); delay(150) }
-                    sendCommand(at, "v6"); delay(200)
-                    sendCommand(at, "s"); delay(200)
-                    sendCommand(at, "h"); delay(200)
-                    sendCommand(at, normalizedPreset(proto)); delay(200)
-                    sendCommand(at, "dc001"); delay(60)
-                    sendCommand(at, "dc001"); delay(100)
-                    if (lowLatency) { sendCommand(at, "L1"); delay(100) }
-                    startStream(at) { sendCommand(at, "s") }
-                    delay(250)
-                }
-                Protocol.LEGACY -> {
-                    sendCommand(at, normalizedPreset(proto)); delay(250)
-                    sendCommand(at, "v1"); delay(200)
-                    sendCommand(at, "s"); delay(200)   // 状态查询（回复含电量 bp）
-                    startStream(at) { sendCommand(at, "d") }   // 开始数据流
-                    delay(200)
-                }
+            for (step in StreamStartPlan.handshake(proto, lightOff)) {
+                ensureLive(at)
+                sendCommand(at, step.cmd)
+                if (step.delayMs > 0L) delay(step.delayMs)
             }
+            val defaultLegacyPreset = when {
+                isLegacyMuseS && caps.ppg && wantPpg -> "p51"
+                caps.ppg && wantPpg -> "p50"
+                else -> "p21"
+            }
+            val targetPreset = normalizedPreset(proto, defaultLegacyPreset)
+            val defaultPref = if (StreamStartPlan.shouldPreferLegacyDc001(isLegacyMuseS, deviceInfo.firmware)) {
+                StreamStartPlan.ID_LEGACY_DC001
+            } else {
+                null
+            }
+            val orderedStrategies = StreamStartPlan.ordered(
+                StreamStartPlan.strategies(proto, targetPreset, lowLatency),
+                preferredStrategy[strategyKey(device)] ?: defaultPref,
+            )
+            at.strategies = orderedStrategies
+            at.strategyIndex = 0
+            runStartStrategy(at, orderedStrategies[0])
             ensureLive(at)
+            logDeviceSummary(at)
 
             at.streaming = true
             at.streamingAtMs = System.currentTimeMillis()
@@ -851,6 +967,114 @@ class MuseBle(private val context: Context, private val listener: Listener) {
         } finally {
             if (session === at) endAttempt(at) else at.close()
         }
+    }
+
+    /** 执行一种开流策略（重置计数并在指定步骤打开 dataOn） */
+    private suspend fun runStartStrategy(at: Attempt, strategy: StartStrategy) {
+        at.dataOn = false
+        at.strategyPackets.set(0)
+        for (step in strategy.steps) {
+            ensureLive(at)
+            if (step.onlyIfNoData && at.strategyPackets.get() > 0) continue
+            if (step.openData) {
+                startStream(at) { sendCommand(at, step.cmd) }
+            } else {
+                sendCommand(at, step.cmd)
+            }
+            if (step.delayMs > 0L) delay(step.delayMs)
+        }
+        if (!at.dataOn) {
+            resetStreamState()
+            at.dataOn = true
+        }
+        at.strategyStartedAtMs = System.currentTimeMillis()
+        lastDataMs = at.strategyStartedAtMs
+    }
+
+    /** 把本次连接读到的头环详情写成一行日志（不记录序列号与蓝牙地址） */
+    private fun logDeviceSummary(at: Attempt) {
+        val info = deviceInfo
+        val unknown = str(R.string.unknown)
+        val protoName = when (at.protocol) {
+            Protocol.ATHENA -> "Athena"
+            Protocol.LEGACY -> "Legacy"
+            null -> unknown
+        }
+        val batt = if (lastBattery >= 0) "$lastBattery%" else unknown
+        val mtuText = when {
+            at.negotiatedMtu > 0 -> at.negotiatedMtu.toString()
+            at.protocol == Protocol.LEGACY -> str(R.string.mtu_default)
+            else -> unknown
+        }
+        listener.onLog(
+            str(
+                R.string.log_device_summary_fmt,
+                protoName,
+                info.firmware?.takeIf { it.isNotBlank() } ?: unknown,
+                info.hardware?.takeIf { it.isNotBlank() } ?: unknown,
+                info.preset?.takeIf { it.isNotBlank() } ?: unknown,
+                batt,
+                at.museCharsSummary.ifEmpty { "-" },
+                at.dataSubscribedCount,
+                mtuText,
+            ),
+            LogKind.INFO,
+        )
+        if (at.controlReplies.get() == 0) {
+            listener.onLog(str(R.string.log_no_control_reply), LogKind.WARN)
+        }
+    }
+
+    /** 数据中断准备重连时，记录本次连接的收包与回复统计，方便定位原因 */
+    private fun logStreamDiagnostics(at: Attempt) {
+        val batt = if (lastBattery >= 0) "$lastBattery%" else str(R.string.unknown)
+        listener.onLog(
+            str(
+                R.string.log_diag_summary_fmt,
+                at.preDataPackets.get(),
+                at.postDataPackets.get(),
+                at.eegPackets.get(),
+                at.imuPackets.get(),
+                at.opticsPackets.get(),
+                at.batteryPackets.get(),
+                at.controlReplies.get(),
+                batt,
+            ),
+            LogKind.WARN,
+        )
+        val bad = at.badFrameCount.get()
+        val unk = at.unknownTagCount.get()
+        if (bad > 0 || unk > 0) {
+            listener.onLog(
+                str(
+                    R.string.log_diag_anomaly_fmt,
+                    bad,
+                    at.firstBadFrameHex ?: "-",
+                    unk,
+                    at.lastUnknownTag.get().coerceAtLeast(0),
+                ),
+                LogKind.WARN,
+            )
+        }
+        at.nonJsonControl?.let { sample ->
+            listener.onLog(str(R.string.log_diag_nonjson_fmt, sample), LogKind.WARN)
+        }
+        val replies = buildString {
+            val rej = synchronized(at.rejectedCmds) { at.rejectedCmds.joinToString(",") }
+            if (rej.isNotEmpty()) append("rej=[").append(rej).append(']')
+            at.verJsonSample?.let {
+                if (isNotEmpty()) append(' ')
+                append("v=").append(it)
+            }
+            at.statusJsonSample?.let {
+                if (isNotEmpty()) append(' ')
+                append("s=").append(it)
+            }
+        }.ifEmpty { "-" }
+        listener.onLog(
+            str(R.string.log_diag_detail_fmt, at.propsSummary.ifEmpty { "-" }, replies),
+            LogKind.WARN,
+        )
     }
 
     /**
@@ -941,9 +1165,11 @@ class MuseBle(private val context: Context, private val listener: Listener) {
         else String.format(Locale.US, "%02d:%02d", m, s)
     }
 
-    /** 数据流期间的看门狗：定期读信号；停流先唤醒一次，长时间没数据就断开重连 */
+    /** 数据流期间的看门狗：定期读信号；刚开流不出数时自动改试备选启动方式；运行中停流先唤醒，长时间没数据就断开重连 */
     private suspend fun watchdog(at: Attempt) {
         var rssiTick = 0
+        var keepAliveTick = 0
+        var batteryPollTicks = 0
         var nudgedForData = 0L      // 已经针对哪个「最后数据时刻」唤醒过，避免同一次停滞反复发命令
         while (true) {
             delay(2000L)
@@ -952,8 +1178,67 @@ class MuseBle(private val context: Context, private val listener: Listener) {
                 rssiTick = 0
                 try { at.gatt.readRemoteRssi() } catch (_: Exception) {}
             }
-            val idle = System.currentTimeMillis() - lastDataMs
+            val now = System.currentTimeMillis()
+            val idle = now - lastDataMs
+
+            // 阶段一：刚连上还没建立稳定数据流 → 在同一次连接里自动依次尝试备选启动方式
+            if (!at.streamEstablished.get()) {
+                val sinceStart = now - at.strategyStartedAtMs
+                val nextIdx = at.strategyIndex + 1
+                if (nextIdx < at.strategies.size &&
+                    sinceStart >= STARTUP_FALLBACK_WAIT_MS &&
+                    idle >= STARTUP_IDLE_MIN_MS
+                ) {
+                    // 若之前记住的优先方式这次失效了，清掉记忆，免得下次继续卡在它上面
+                    if (at.strategyIndex == 0) {
+                        at.strategies.firstOrNull()?.let { first ->
+                            preferredStrategy.remove(strategyKey(at.device), first.id)
+                        }
+                    }
+                    val next = at.strategies[nextIdx]
+                    listener.onLog(
+                        str(
+                            R.string.log_try_fallback_fmt,
+                            (idle / 1000).toInt(),
+                            nextIdx + 1,
+                            at.strategies.size,
+                            strategyLabel(next),
+                        ),
+                        LogKind.WARN,
+                    )
+                    at.strategyIndex = nextIdx
+                    try {
+                        runStartStrategy(at, next)
+                    } catch (_: Exception) {
+                        break
+                    }
+                    continue
+                }
+                if (nextIdx >= at.strategies.size && idle > STARTUP_GIVEUP_MS) {
+                    logStreamDiagnostics(at)
+                    listener.onError(str(R.string.log_no_data_fmt, (idle / 1000).toInt()))
+                    at.selfClosed = true
+                    try { at.gatt.disconnect() } catch (_: Exception) {}
+                    withTimeoutOrNull(DROP_CONFIRM_MS) { at.lost.await() }
+                    linkLost(at, LinkStatus.NO_CALLBACK)
+                    break
+                }
+                continue
+            }
+
+            // 阶段二：已经稳定出过数 → Legacy 每 10 秒发一次 k 保活（不对 Athena 发送）；
+            // 若 000b 遥测包电量恒为 0（Muse S MS-02 特性），每 60 秒用一次 s 刷新真实电量
+            if (at.protocol == Protocol.LEGACY && ++keepAliveTick >= 5) {
+                keepAliveTick = 0
+                if (at.telemetryBatteryZero.get() && ++batteryPollTicks >= 6) {
+                    batteryPollTicks = 0
+                    sendCommand(at, "s")
+                } else {
+                    sendCommand(at, "k")
+                }
+            }
             if (idle > WATCHDOG_DROP_MS) {
+                logStreamDiagnostics(at)
                 listener.onError(str(R.string.log_no_data_fmt, (idle / 1000).toInt()))
                 at.selfClosed = true
                 try { at.gatt.disconnect() } catch (_: Exception) {}
@@ -969,10 +1254,19 @@ class MuseBle(private val context: Context, private val listener: Listener) {
                 // 数据恢复后 CSV 里留下一段真实的空档；不这样的话，之后所有样本的时间都会
                 // 被整体挤前（看起来像没有断过），和同一行里按手机时间写的事件标记对不上
                 resetStreamState()
-                when (at.protocol) {
-                    Protocol.ATHENA -> { sendCommand(at, "dc001"); delay(60); sendCommand(at, "s") }
-                    Protocol.LEGACY -> sendCommand(at, "d")
-                    null -> {}
+                val active = at.strategies.getOrNull(at.strategyIndex)
+                if (active != null && active.resumeSteps.isNotEmpty()) {
+                    for (step in active.resumeSteps) {
+                        if (session !== at || !at.streaming) break
+                        sendCommand(at, step.cmd)
+                        if (step.delayMs > 0L) delay(step.delayMs)
+                    }
+                } else {
+                    when (at.protocol) {
+                        Protocol.ATHENA -> { sendCommand(at, "dc001"); delay(60); sendCommand(at, "s") }
+                        Protocol.LEGACY -> sendCommand(at, "d")
+                        null -> {}
+                    }
                 }
             }
         }
@@ -1074,55 +1368,91 @@ class MuseBle(private val context: Context, private val listener: Listener) {
 
     // ====================== 配置步骤 ======================
 
-    private suspend fun requestMtuSafe(at: Attempt) {
-        if (at.closed) return
+    private suspend fun requestMtuSafe(at: Attempt): Int {
+        if (at.closed) return -1
         val d = CompletableDeferred<Int>()
         at.mtu = d
         val ok = try { at.gatt.requestMtu(185) } catch (e: Exception) { false }
-        if (!ok) { at.mtu = null; return }
-        withTimeoutOrNull(3000L) { d.await() }
+        if (!ok) { at.mtu = null; return -1 }
+        val res = withTimeoutOrNull(3000L) { d.await() } ?: -1
         at.mtu = null
+        return res
     }
 
-    /** 开启特征 notify（写 CCCD 并等待完成）；返回是否发起成功 */
+    /** 开启特征 notify/indicate（写 CCCD 并等待完成）；返回是否真正订阅成功 */
     private suspend fun subscribe(at: Attempt, c: BluetoothGattCharacteristic): Boolean {
         if (at.closed) return false
-        try { at.gatt.setCharacteristicNotification(c, true) } catch (_: Exception) {}
-        val cccd = c.getDescriptor(MuseUuids.CCCD) ?: return false
+        val props = c.properties
+        val cccdVal = when {
+            (props and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ->
+                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            (props and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0 ->
+                BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+            else -> {
+                listener.onLog(str(R.string.log_sub_no_notify_fmt, shortUuid(c.uuid)), LogKind.WARN)
+                return false
+            }
+        }
+        val localOk = try { at.gatt.setCharacteristicNotification(c, true) } catch (_: Exception) { false }
+        if (!localOk) {
+            listener.onLog(str(R.string.log_sub_local_fail_fmt, shortUuid(c.uuid)), LogKind.WARN)
+        }
+        val cccd = c.getDescriptor(MuseUuids.CCCD)
+        if (cccd == null) {
+            listener.onLog(str(R.string.log_sub_no_cccd_fmt, shortUuid(c.uuid)), LogKind.WARN)
+            return false
+        }
         val d = CompletableDeferred<Int>()
         at.descriptor = d
-        val initiated = try {
-            if (Build.VERSION.SDK_INT >= 33) {
-                at.gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
-                    BluetoothStatusCodes.SUCCESS
-            } else {
-                @Suppress("DEPRECATION")
-                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                @Suppress("DEPRECATION")
-                at.gatt.writeDescriptor(cccd)
+        var writeRc = BluetoothStatusCodes.SUCCESS
+        var initiated = false
+        for (tryIdx in 0..1) {
+            if (tryIdx > 0) delay(150L)
+            if (at.closed || at.lost.isCompleted) { at.descriptor = null; return false }
+            try {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    writeRc = at.gatt.writeDescriptor(cccd, cccdVal)
+                    initiated = writeRc == BluetoothStatusCodes.SUCCESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    cccd.value = cccdVal
+                    @Suppress("DEPRECATION")
+                    initiated = at.gatt.writeDescriptor(cccd)
+                    writeRc = if (initiated) BluetoothStatusCodes.SUCCESS else -1
+                }
+            } catch (_: Exception) {
+                initiated = false
+                writeRc = -1
             }
-        } catch (e: Exception) {
-            false
+            if (initiated) break
         }
-        if (!initiated) { at.descriptor = null; return false }
+        if (!initiated) {
+            at.descriptor = null
+            listener.onLog(str(R.string.log_sub_write_fail_fmt, shortUuid(c.uuid), writeRc), LogKind.ERROR)
+            return false
+        }
         val st: Int? = withTimeoutOrNull(5000L) { d.await() }
         at.descriptor = null
         ensureLive(at)
-        if (st == null) listener.onLog(str(R.string.log_sub_timeout_fmt, c.uuid.toString()), LogKind.WARN)
-        else if (st != BluetoothGatt.GATT_SUCCESS) {
+        if (st == null) {
+            listener.onLog(str(R.string.log_sub_timeout_fmt, shortUuid(c.uuid)), LogKind.WARN)
+            return false
+        }
+        if (st != BluetoothGatt.GATT_SUCCESS) {
             listener.onLog(
-                str(R.string.log_sub_fail_fmt, c.uuid.toString(), describeGattStatus(st)),
+                str(R.string.log_sub_fail_fmt, shortUuid(c.uuid), describeGattStatus(st)),
                 LogKind.ERROR,
             )
+            return false
         }
         return true
     }
 
     // ====================== 命令 ======================
 
-    private fun normalizedPreset(proto: Protocol): String {
+    private fun normalizedPreset(proto: Protocol, defaultLegacy: String = "p21"): String {
         val configured = preset?.trim()?.takeIf { it.isNotEmpty() }
-        if (configured == null) return if (proto == Protocol.ATHENA) "p1041" else "p21"
+        if (configured == null) return if (proto == Protocol.ATHENA) "p1041" else defaultLegacy
         val p = if (configured.startsWith("p")) configured else "p$configured"
         if (proto == Protocol.ATHENA && p !in ATHENA_PRESETS) {
             listener.onError(str(R.string.warn_preset_fmt, p))
@@ -1146,9 +1476,14 @@ class MuseBle(private val context: Context, private val listener: Listener) {
             }
         }
         lastCmdMs = System.currentTimeMillis()
+        at.lastSentCmd = cmd
         try {
             if (Build.VERSION.SDK_INT >= 33) {
-                val rc = at.gatt.writeCharacteristic(c, bytes, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                var rc = at.gatt.writeCharacteristic(c, bytes, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                if (rc == BluetoothStatusCodes.ERROR_GATT_WRITE_REQUEST_BUSY) {
+                    try { Thread.sleep(60) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+                    rc = at.gatt.writeCharacteristic(c, bytes, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                }
                 if (rc != BluetoothStatusCodes.SUCCESS) {
                     listener.onLog(str(R.string.log_cmd_fail_fmt, cmd, rc), LogKind.ERROR)
                 }
@@ -1158,7 +1493,15 @@ class MuseBle(private val context: Context, private val listener: Listener) {
                 @Suppress("DEPRECATION")
                 c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
                 @Suppress("DEPRECATION")
-                at.gatt.writeCharacteristic(c)
+                var ok = at.gatt.writeCharacteristic(c)
+                if (!ok) {
+                    try { Thread.sleep(60) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+                    @Suppress("DEPRECATION")
+                    ok = at.gatt.writeCharacteristic(c)
+                }
+                if (!ok) {
+                    listener.onLog(str(R.string.log_cmd_fail_fmt, cmd, -1), LogKind.ERROR)
+                }
             }
         } catch (_: Exception) {
         }
@@ -1235,28 +1578,68 @@ class MuseBle(private val context: Context, private val listener: Listener) {
     private fun handleNotify(at: Attempt, uuid: UUID, data: ByteArray) {
         if (data.isEmpty()) return
         if (uuid != MuseUuids.CONTROL) {
-            // 正式开流之前收到的数据不采用（见 startStream）
-            if (!at.dataOn) return
+            // 正式开流之前收到的数据不采用（见 startStream），但记下数量便于排查
+            if (!at.dataOn) {
+                at.preDataPackets.incrementAndGet()
+                return
+            }
             // 控制通道的应答不算「有数据」：头环已经不发数据、却仍在应答命令时（旧版就是这样），
             // 看门狗会被这些应答一次次重置，只提示「数据停了」却永远不重连，界面还显示「数据流正常」
             lastDataMs = System.currentTimeMillis()
+            at.postDataPackets.incrementAndGet()
+            val n = at.strategyPackets.incrementAndGet()
+            if (n >= STABLE_DATA_PACKETS && at.streamEstablished.compareAndSet(false, true)) {
+                val strat = at.strategies.getOrNull(at.strategyIndex)
+                if (strat != null && strat.id != StreamStartPlan.ID_STANDARD) {
+                    preferredStrategy[strategyKey(at.device)] = strat.id
+                }
+                if (strat != null && at.strategyIndex > 0) {
+                    listener.onLog(str(R.string.log_strategy_worked_fmt, strategyLabel(strat)), LogKind.OK)
+                }
+            }
         }
         try {
             when {
-                MuseUuids.isAthenaData(uuid) -> onAthenaData(data)
-                uuid == MuseUuids.CONTROL -> onControl(data)
+                MuseUuids.isAthenaData(uuid) -> onAthenaData(at, data)
+                uuid == MuseUuids.CONTROL -> onControl(at, data)
                 uuid == MuseUuids.TELEMETRY -> {
                     val t = MuseProtocol.decodeLegacyTelemetry(data)
-                    if (t.batteryPercent in 0f..100f) lastBattery = t.batteryPercent.toInt()
+                    val pct = t.batteryPercent.toInt()
+                    // Muse S（MS-02 等）的 000b 遥测包电量字段常为 0，真实电量在控制通道 s 的 bp 字段里；
+                    // 仅当电量 ≥ 1% 或确实已从 1% 降到 0% 时才采用，避免把 100% 覆盖成 0%
+                    if (pct in 1..100 || (pct == 0 && lastBattery in 0..1)) {
+                        lastBattery = pct
+                        listener.onBattery(pct)
+                    } else if (pct == 0) {
+                        at.telemetryBatteryZero.set(true)
+                    }
+                    at.batteryPackets.incrementAndGet()
                     listener.onTelemetry(t)
                 }
-                uuid == MuseUuids.ACCELEROMETER -> onLegacyImu(data, isAcc = true)
-                uuid == MuseUuids.GYRO -> onLegacyImu(data, isAcc = false)
-                uuid == MuseUuids.PPG1 -> onLegacyPpg(0, data)
-                uuid == MuseUuids.PPG2 -> onLegacyPpg(1, data)
-                uuid == MuseUuids.PPG3 -> onLegacyPpg(2, data)
-                MuseUuids.LEGACY_EEG_CHANNELS.contains(uuid) ->
-                    onLegacyEeg(MuseUuids.LEGACY_EEG_CHANNELS.indexOf(uuid), data)
+                uuid == MuseUuids.ACCELEROMETER -> {
+                    at.imuPackets.incrementAndGet()
+                    onLegacyImu(data, isAcc = true)
+                }
+                uuid == MuseUuids.GYRO -> {
+                    at.imuPackets.incrementAndGet()
+                    onLegacyImu(data, isAcc = false)
+                }
+                uuid == MuseUuids.PPG1 -> {
+                    at.opticsPackets.incrementAndGet()
+                    onLegacyPpg(0, data)
+                }
+                uuid == MuseUuids.PPG2 -> {
+                    at.opticsPackets.incrementAndGet()
+                    onLegacyPpg(1, data)
+                }
+                uuid == MuseUuids.PPG3 -> {
+                    at.opticsPackets.incrementAndGet()
+                    onLegacyPpg(2, data)
+                }
+                MuseUuids.LEGACY_EEG_CHANNELS.contains(uuid) -> {
+                    at.eegPackets.incrementAndGet()
+                    onLegacyEeg(at, MuseUuids.LEGACY_EEG_CHANNELS.indexOf(uuid), data)
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "notify parse error", e)
@@ -1267,15 +1650,30 @@ class MuseBle(private val context: Context, private val listener: Listener) {
 
     // ---- Athena ----
 
-    private fun onAthenaData(data: ByteArray) {
+    private fun onAthenaData(at: Attempt, data: ByteArray) {
         val packets = MuseProtocol.splitPackets(data)
-        if (packets.isEmpty()) return
+        if (packets.isEmpty()) {
+            at.badFrameCount.incrementAndGet()
+            if (at.firstBadFrameHex == null) {
+                val head = data.take(16).joinToString("") { "%02X".format(it) }
+                at.firstBadFrameHex = "${data.size}B:$head"
+            }
+            return
+        }
         val hostTime = nowSeconds()
         for (packet in packets) {
+            if (packet.size >= MuseProtocol.ATHENA_PACKET_HEADER_SIZE) {
+                val ptag = packet[9].toInt() and 0xFF
+                if (MuseProtocol.SENSOR_CONFIG[ptag] == null) {
+                    at.unknownTagCount.incrementAndGet()
+                    at.lastUnknownTag.set(ptag)
+                }
+            }
             for (block in MuseProtocol.blocks(packet)) {
                 val cfg = MuseProtocol.SENSOR_CONFIG[block.tag] ?: continue
                 when (cfg.kind) {
                     MuseProtocol.SensorCfg.KIND_EEG -> {
+                        at.eegPackets.incrementAndGet()
                         val ch = MuseProtocol.decodeAthenaEeg(block.payload, cfg.nChannels, cfg.nSamples)
                         val n = cfg.nSamples
                         val ts = DoubleArray(n)
@@ -1284,6 +1682,7 @@ class MuseBle(private val context: Context, private val listener: Listener) {
                         listener.onEeg(SampleBatch(ts, MuseProtocol.takeChannels(ch, 4)), auxIncluded = false)
                     }
                     MuseProtocol.SensorCfg.KIND_ACC_GYRO -> {
+                        at.imuPackets.incrementAndGet()
                         val (acc, gyro) = MuseProtocol.decodeAthenaAccGyro(block.payload, cfg.nSamples)
                         val n = cfg.nSamples
                         val ts = DoubleArray(n)
@@ -1293,6 +1692,7 @@ class MuseBle(private val context: Context, private val listener: Listener) {
                         listener.onGyro(SampleBatch(ts.copyOf(n), gyro))
                     }
                     MuseProtocol.SensorCfg.KIND_OPTICS -> {
+                        at.opticsPackets.incrementAndGet()
                         val ch = MuseProtocol.decodeAthenaOptics(block.payload, block.tag, cfg.nChannels, cfg.nSamples)
                         val n = cfg.nSamples
                         val ts = DoubleArray(n)
@@ -1301,6 +1701,7 @@ class MuseBle(private val context: Context, private val listener: Listener) {
                         listener.onOptics(SampleBatch(ts, ch))
                     }
                     MuseProtocol.SensorCfg.KIND_BATTERY -> {
+                        at.batteryPackets.incrementAndGet()
                         val pct = MuseProtocol.decodeAthenaBattery(block.payload)
                         if (pct >= 0) {
                             lastBattery = pct
@@ -1315,7 +1716,7 @@ class MuseBle(private val context: Context, private val listener: Listener) {
 
     // ---- Legacy ----
 
-    private fun onLegacyEeg(chIndex: Int, packet: ByteArray) {
+    private fun onLegacyEeg(at: Attempt, chIndex: Int, packet: ByteArray) {
         if (packet.size < 20) return
         val (tm, values) = MuseProtocol.decodeLegacyEeg(packet)
         System.arraycopy(values, 0, legacyEeg[chIndex], 0, values.size)
@@ -1336,7 +1737,10 @@ class MuseBle(private val context: Context, private val listener: Listener) {
         corr.advanceTo(legacyEegSampleIndex)
         corr.timestamps(n, hostTime, ts)
         legacyEegSampleIndex += n
-        listener.onEeg(SampleBatch(ts, legacyEeg.map { it.copyOf() }.toTypedArray()), auxIncluded = true)
+        listener.onEeg(
+            SampleBatch(ts, legacyEeg.map { it.copyOf() }.toTypedArray()),
+            auxIncluded = at.legacyAuxSubscribed,
+        )
         for (i in legacyEegArrival.indices) legacyEegArrival[i] = Double.MAX_VALUE
     }
 
@@ -1382,15 +1786,16 @@ class MuseBle(private val context: Context, private val listener: Listener) {
 
     // ---- 控制通道 ----
 
-    private fun onControl(data: ByteArray) {
+    private fun onControl(at: Attempt, data: ByteArray) {
         val msg = controlAssembler.feed(data) ?: return
+        at.controlReplies.incrementAndGet()
         Log.d(TAG, "control: $msg")
         listener.onControlMessage(msg)
         // 尝试提取设备信息（JSON 或键值对）
-        parseDeviceInfo(msg)
+        parseDeviceInfo(at, msg)
     }
 
-    private fun parseDeviceInfo(msg: String) {
+    private fun parseDeviceInfo(at: Attempt, msg: String) {
         try {
             val json = org.json.JSONObject(msg)
             fun opt(k: String) = if (json.has(k) && !json.isNull(k)) json.get(k).toString() else null
@@ -1405,8 +1810,32 @@ class MuseBle(private val context: Context, private val listener: Listener) {
                 lastBattery = it
                 listener.onBattery(it)
             }
+            if (json.has("rc") && !json.isNull("rc")) {
+                val rc = json.optInt("rc", 0)
+                if (rc != 0) {
+                    val cmd = at.lastSentCmd ?: "?"
+                    Log.w(TAG, "headband rejected $cmd (rc=$rc)")
+                    synchronized(at.rejectedCmds) {
+                        if (at.rejectedCmds.size < 8) at.rejectedCmds.add("$cmd:$rc")
+                    }
+                }
+            }
+            // 保存去敏后的版本/状态 JSON（移除序列号/MAC/设备ID），仅在收不到数据时随诊断日志输出
+            val hasVer = json.has("fw") || json.has("hw") || json.has("pv")
+            val hasStatus = json.has("ps") || json.has("bp") || json.has("st")
+            if (hasVer || hasStatus) {
+                val clean = org.json.JSONObject(msg)
+                clean.remove("sn")
+                clean.remove("ma")
+                clean.remove("id")
+                val text = clean.toString().take(180)
+                if (hasVer) at.verJsonSample = text
+                if (hasStatus) at.statusJsonSample = text
+            }
         } catch (_: Exception) {
-            // 非 JSON 回复，忽略
+            if (at.nonJsonControl == null) {
+                at.nonJsonControl = msg.replace(Regex("[^\\x20-\\x7E]"), "?").take(60)
+            }
         }
     }
 

@@ -1,0 +1,5 @@
+- Better support for legacy Muse S headbands (e.g. 2.x firmware): connects steadily without dropping, auto-switches startup modes if needed, and remembers what worked
+- Fixed battery dropping to 0% on some Muse S headbands; now refreshes real battery every minute
+- Fixed CSV column mismatch on legacy Muse S recordings
+- Retries after clearing Bluetooth cache to avoid false "not a Muse" errors
+- Connection log now records headband firmware and hardware info

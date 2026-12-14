@@ -187,8 +187,30 @@
     <string name="log_failed_fmt">Failed: %1$s</string>
     <string name="log_sub_timeout_fmt">Timed out enabling data channel %1$s</string>
     <string name="log_sub_fail_fmt">Enabling data channel failed %1$s (%2$s)</string>
+    <string name="log_sub_no_notify_fmt">Skipped channel %1$s (notifications not supported)</string>
+    <string name="log_sub_no_cccd_fmt">Channel %1$s has no notification descriptor</string>
+    <string name="log_sub_write_fail_fmt">Could not enable channel %1$s (write rc=%2$d)</string>
+    <string name="log_sub_local_fail_fmt">Android refused local notifications for channel %1$s</string>
+    <string name="log_services_retry">Muse data characteristics missing — refreshing cache and retrying…</string>
     <string name="log_cmd_fail_fmt">Sending command %1$s to the headband failed (rc=%2$d)</string>
     <string name="log_write_fail_fmt">Sending a command to the headband failed (%1$s)</string>
+    <string name="log_device_summary_fmt">Device info: %1$s · fw %2$s · hw %3$s · preset %4$s · battery %5$s · chars %6$s (%7$d subscribed, MTU %8$s)</string>
+    <string name="log_no_control_reply">No reply from the headband on the control channel after setup</string>
+    <string name="log_try_fallback_fmt">No steady data for %1$d s — trying startup mode %2$d/%3$d (%4$s)</string>
+    <string name="log_strategy_worked_fmt">Startup mode %1$s worked — receiving data</string>
+    <string name="log_diag_summary_fmt">Packets: pre-start %1$d, active %2$d (EEG %3$d / IMU %4$d / optics %5$d / batt %6$d), replies %7$d, battery %8$s</string>
+    <string name="log_diag_detail_fmt">Char props: %1$s · Replies: %2$s</string>
+    <string name="log_diag_anomaly_fmt">Unrecognized data: bad frames %1$d (first: %2$s), unknown tags %3$d (0x%4$02X)</string>
+    <string name="log_diag_nonjson_fmt">Non-JSON control reply: %1$s</string>
+    <string name="mtu_default">default(23)</string>
+    <string name="strat_standard">Standard</string>
+    <string name="strat_prime_preset">Two-stage</string>
+    <string name="strat_prime_alt_fmt">Two-stage (%1$s)</string>
+    <string name="strat_basic_p21">Basic (p21)</string>
+    <string name="strat_legacy_v2_fmt">v2 (%1$s)</string>
+    <string name="strat_legacy_p61_fmt">Muse S (%1$s)</string>
+    <string name="strat_legacy_p21_direct">Direct (p21)</string>
+    <string name="strat_legacy_dc001">dc001 start</string>
     <string name="log_reconnected_fmt">Reconnected (reconnect #%1$d, gap %2$d s)</string>
     <string name="log_probe_seen_fmt">Headband is still reachable (signal %1$d dBm)</string>
     <string name="log_probe_missing_fmt">Headband not found within %1$d s: it may be powered off, too far away, or in use by another app</string>

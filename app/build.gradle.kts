@@ -19,8 +19,8 @@ android {
         applicationId = "com.neuroskill.muserecorder"
         minSdk = 24
         targetSdk = 35
-        versionCode = 16
-        versionName = "1.10.0"
+        versionCode = 20
+        versionName = "1.10.1"
     }
 
     signingConfigs {

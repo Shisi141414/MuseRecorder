@@ -503,7 +503,7 @@ object MuseHub {
         if (!recorder.isRecording) {
             val c = caps.value
             val columns = CsvRecorder.Columns(
-                aux = c == null || conn.value.protocol == com.neuroskill.muserecorder.ble.Protocol.LEGACY,
+                aux = c?.aux ?: false,
                 accel = prefs.recordAccel && (c?.accel ?: false),
                 gyro = prefs.recordGyro && (c?.gyro ?: false),
                 optics = prefs.recordPpg && (c?.optics ?: false),
@@ -667,10 +667,6 @@ object MuseHub {
 
         override fun onTelemetry(t: MuseProtocol.Telemetry) {
             telemetry.value = t
-            if (t.batteryPercent in 0f..100f) {
-                battery.value = t.batteryPercent.toInt()
-                recorder.setBattery(t.batteryPercent.toInt())
-            }
         }
 
         override fun onControlMessage(message: String) {

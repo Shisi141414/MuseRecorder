@@ -206,14 +206,14 @@ class CsvRecorder(private val context: Context) {
                     when (event) {
                         is Event.Eeg -> {
                             val n = event.ts.size
-                            val nCh = minOf(event.data.size, if (columns.aux) 5 else 4)
+                            val expectedCh = if (columns.aux) 5 else 4
                             val hsi = hsiLevels
                             for (i in 0 until n) {
                                 sb.setLength(0)
                                 sb.append(tsFormat.format(Date((event.ts[i] * 1000.0).toLong())))
-                                for (c in 0 until nCh) {
+                                for (c in 0 until expectedCh) {
                                     sb.append(',')
-                                    appendFloat(sb, event.data[c][i], 2)
+                                    if (c < event.data.size) appendFloat(sb, event.data[c][i], 2)
                                 }
                                 if (columns.accel) {
                                     val a = accLatest

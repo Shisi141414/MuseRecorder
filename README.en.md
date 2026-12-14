@@ -3,7 +3,7 @@
 English | **[中文](README.md)**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v1.10.0-blue)](https://github.com/Shisi141414/MuseRecorder/releases)
+[![Release](https://img.shields.io/badge/release-v1.10.1-blue)](https://github.com/Shisi141414/MuseRecorder/releases)
 
 > An independent community project, not affiliated with InterAxon Inc. "Muse" is a trademark of InterAxon Inc.
 > Author: Han Haoqi (韩浩琦)
@@ -39,7 +39,7 @@ foreground service + wake lock + automatic reconnection.
 ## Download
 
 Get the latest APK from [Releases](https://github.com/Shisi141414/MuseRecorder/releases)
-(`MuseRecorder-v1.10.0.apk`), transfer it to your phone and install (allow unknown sources).
+(`MuseRecorder-v1.10.1.apk`), transfer it to your phone and install (allow unknown sources).
 Requires Android 8.0+.
 
 ## Drops and reconnection

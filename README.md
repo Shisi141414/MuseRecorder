@@ -3,7 +3,7 @@
 **[English](README.en.md)** | 中文
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v1.10.0-blue)](https://github.com/Shisi141414/MuseRecorder/releases)
+[![Release](https://img.shields.io/badge/release-v1.10.1-blue)](https://github.com/Shisi141414/MuseRecorder/releases)
 
 > 独立社区作品，与 InterAxon Inc.（Muse 品牌方）无隶属关系；"Muse" 是 InterAxon Inc. 的商标。
 > 作者：韩浩琦 (Han Haoqi)
@@ -37,7 +37,7 @@ Android 原生应用：连接 **Muse S (Gen 2 / Athena)** 及 Muse 2016 / Muse 2
 
 ## 下载安装
 
-从 [Releases](https://github.com/Shisi141414/MuseRecorder/releases) 下载最新 APK（`MuseRecorder-v1.10.0.apk`），
+从 [Releases](https://github.com/Shisi141414/MuseRecorder/releases) 下载最新 APK（`MuseRecorder-v1.10.1.apk`），
 传到手机安装（允许未知来源）。系统要求 Android 8.0+。
 
 ## 断线与重连
